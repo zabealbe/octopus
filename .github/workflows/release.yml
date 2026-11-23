@@ -177,9 +177,6 @@ jobs:
             arch: x86_64
     env:
       BUILD_TARGET: ${{ matrix.target }}
-      GRADLE_CACHE: |
-        ~/.gradle/caches
-        ~/.gradle/wrapper
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,12 +186,32 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - id: gradle
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.GRADLE_CACHE }}
-          key: gradle-${{ hashFiles('crates/mobile/gen/android/**/*.gradle*', 'crates/mobile/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: gradle-
+      - name: Resolve Maven Central through Google's mirror
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat >~/.gradle/init.d/maven-central-mirror.init.gradle.kts <<'EOF'
+          // Puts Google's mirror of Maven Central ahead of every repository a build declares, since Maven Central rate-limits
+          // the addresses GitHub's runners share. The declared repositories stay behind it for anything the mirror lacks.
+          val mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          fun RepositoryHandler.mirrorFirst() {
+              val repository = maven { url = uri(mirror) }
+              remove(repository)
+              addFirst(repository)
+          }
+
+          beforeSettings {
+              pluginManagement.repositories {
+                  if (isEmpty()) gradlePluginPortal()
+                  mirrorFirst()
+              }
+          }
+
+          beforeProject {
+              buildscript.repositories.mirrorFirst()
+              repositories.mirrorFirst()
+          }
+          EOF
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.triple }}
@@ -206,11 +223,6 @@ jobs:
           path: crates/mobile/gen/android/app/build/outputs/apk/${{ matrix.arch }}/release/app-${{ matrix.arch }}-release-unsigned.apk
           if-no-files-found: error
           retention-days: 1
-      - if: github.event_name == 'schedule' && matrix.target == 'aarch64' && steps.gradle.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.GRADLE_CACHE }}
-          key: ${{ steps.gradle.outputs.cache-primary-key }}
 
   macos-dmg:
     needs: [version, macos]
