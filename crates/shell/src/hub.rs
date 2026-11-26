@@ -11,7 +11,7 @@ use octopus_proto::account::{Account, Change, Link as AccountLink};
 use octopus_proto::device::PublicKey;
 use octopus_proto::ops::{Revised, SessionSync, TaskFocus, WorkspaceRename, WorkspaceSetColor};
 use octopus_proto::pairing::Invite;
-use octopus_proto::settings::{AgentFlags, Current, Settings};
+use octopus_proto::settings::{Current, Settings};
 use octopus_proto::types::{Color, Listening, LockHolder, Task, Workspace, WorkspaceId};
 use octopus_proto::{Event, Op, Push, now};
 use serde::Serialize;
@@ -677,14 +677,11 @@ impl Hub {
         Model { version, lists: lists(&state.caches, &state.waking), tasks, unread }
     }
 
-    /// Focuses the task with the account's flags for its harness, its agent waking until the server's answer reaches
-    /// this client's cache.
+    /// Focuses the task, its agent waking until the server's answer reaches this client's cache.
     pub async fn focus(&self, at: TaskRef) -> Result<(), String> {
-        let harness = self.task(&at)?.harness;
-        let args = self.me.account.settings().current().agent_flags.get(&harness).map(AgentFlags::args);
         lock(&self.state).waking.insert(at.clone(), None);
         self.model_changed.notify_one();
-        let focused = self.call(&at.server, &TaskFocus { task: at.task.clone(), args: args.unwrap_or_default() }).await;
+        let focused = self.call(&at.server, &TaskFocus { task: at.task.clone(), args: Vec::new() }).await;
         match &focused {
             Ok(Revised { rev }) => lock(&self.state).waking.insert(at, Some(*rev)),
             Err(_) => lock(&self.state).waking.remove(&at),

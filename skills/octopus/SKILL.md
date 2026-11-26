@@ -155,7 +155,7 @@ Focus a task, starting its agent if it has none.
 
 - `--server <server>`: The paired server's name.
 - `--task <task>`: The task's id.
-- `--args <args>`: The args an agent this focus starts runs after its harness's argv, before its start or resume args, e.g. ["--model","opus"]; a running agent keeps the args it started with.
+- `--args <args>`: The args an agent this focus starts runs after its harness's argv and the agent flags of the focusing client's account, before its resume args, e.g. ["fix the failing test"]; a running agent keeps the args it started with.
 
 ## `octopus task get`
 

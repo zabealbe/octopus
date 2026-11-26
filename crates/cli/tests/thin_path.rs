@@ -4,14 +4,17 @@ use std::path::Path;
 
 use common::{
     OCTOPUS, SERVER, ServerProcess, agent, connect, create, echo_agent, eventually, focus, harness, holder_name,
-    read_until, refused, reporting_agent, send, server, set_harness, start, status_report, task, task_create,
-    workspace,
+    identity, local, read_until, refused, reporting_agent, send, server, set_harness, start, status_report, task,
+    task_create, workspace,
 };
+use octopus_client::Connection;
 use octopus_proto::Error;
+use octopus_proto::device::DeviceKey;
 use octopus_proto::ops::{
     AgentReportSession, EnvVar, HarnessList, HarnessSet, TaskCreate, TaskFocus, TaskMove, TaskSetSession, TermClaim,
     TermClose, TermOpen, TermResize, TermSend, TermTakeLock,
 };
+use octopus_proto::settings::{AgentFlags, Setting};
 use octopus_proto::types::{
     Agent, AgentStatus, ENV_SERVER, ENV_TASK, FRESH_SESSION, Mode, SessionId, SessionStart, Stream, TaskId, TaskState,
 };
@@ -463,4 +466,23 @@ async fn the_server_stops_an_agent_idle_silent_and_unshown_for_the_reclaim_time(
     }
     focus(&laptop, &idle).await;
     assert_eq!(task(&laptop, &idle).await.agent, Agent::Running { status: AgentStatus::Idle });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_starts_with_its_accounts_flags_whichever_process_of_the_device_focuses_it() {
+    let (dir, running) = server().await;
+    let starts = dir.path().join("starts");
+    let key = DeviceKey::generate();
+    let app = identity("app", &key);
+    let flags = AgentFlags::try_from("--model opus".to_string()).expect("flags");
+    let set = Setting::AgentFlags([("sessions".to_string(), flags)].into());
+    app.account.update_settings(|settings| settings.set(&app.key, set)).expect("set");
+    let on_app = Connection::connect(&local(&running.socket), &app).await.expect("connecting syncs the settings");
+    let workspace = workspace(&on_app, dir.path()).await;
+    on_app.call(&sessions_harness("sessions", &starts)).await.expect("harness.set");
+    let id = create(&on_app, &workspace, Mode::InPlace, "sessions").await;
+
+    let cli = Connection::connect(&local(&running.socket), &identity("cli", &key)).await.expect("connect");
+    cli.call(&TaskFocus { task: id, args: vec!["fix it".into()] }).await.expect("task.focus");
+    started_with(&starts, &["--model opus fix it".into()]).await;
 }

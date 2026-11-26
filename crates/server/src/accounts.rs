@@ -7,7 +7,7 @@ use octopus_proto::account::{self, Account, AccountId};
 use octopus_proto::device::PublicKey;
 use octopus_proto::ops::{AccountJoin, AccountSync, Hosted, Synced};
 use octopus_proto::remote;
-use octopus_proto::settings::Settings;
+use octopus_proto::settings::{AgentFlags, Settings};
 use octopus_proto::{Error, Event};
 
 use crate::client::Client;
@@ -30,6 +30,17 @@ pub(crate) fn load(accounts: Vec<(Account, Settings)>) -> HashMap<AccountId, Tru
 impl State {
     pub(crate) fn is_member(&self, key: &PublicKey) -> bool {
         self.trusted.values().any(|trusted| trusted.state.is_member(key))
+    }
+
+    /// The flags `client`'s account keeps for `harness`: a paired device's own account, and the owner's for a client
+    /// on this machine.
+    pub(crate) fn agent_flags(&self, client: &Client, harness: &str) -> Result<Vec<String>, Error> {
+        let account = match client {
+            Client::Paired(key) => self.trusted.values().find(|trusted| trusted.state.is_member(key)),
+            Client::Local(_) => self.store.owner()?.and_then(|id| self.trusted.get(&id)),
+        };
+        let flags = account.and_then(|trusted| trusted.settings.current().agent_flags.remove(harness));
+        Ok(flags.as_ref().map(AgentFlags::args).unwrap_or_default())
     }
 
     /// Whether a trusted account holds an invite no device has taken yet.

@@ -251,7 +251,7 @@ impl Server {
             TaskRename::NAME => call::<TaskRename>(args, |op| self.task_rename(op)),
             TaskSetSession::NAME => call::<TaskSetSession>(args, |op| self.task_set_session(op)),
             TaskArchive::NAME => call::<TaskArchive>(args, |op| self.task_archive(op)),
-            TaskFocus::NAME => call::<TaskFocus>(args, |op| self.task_focus(op)),
+            TaskFocus::NAME => call::<TaskFocus>(args, |op| self.task_focus(client, op)),
             TaskGet::NAME => call::<TaskGet>(args, |op| {
                 let state = lock(&self.state);
                 Ok(state.view(&state.store.task(&op.task)?))

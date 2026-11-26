@@ -452,8 +452,9 @@ op!(
     TaskFocus = "task.focus" -> Revised {
         /// The task's id.
         task: TaskId,
-        /// The args an agent this focus starts runs after its harness's argv, before its start or resume
-        /// args, e.g. ["--model","opus"]; a running agent keeps the args it started with.
+        /// The args an agent this focus starts runs after its harness's argv and the agent flags of the focusing
+        /// client's account, before its resume args, e.g. ["fix the failing test"]; a running agent keeps the args
+        /// it started with.
         args: Vec<String>,
     }
 );

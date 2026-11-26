@@ -8,6 +8,7 @@ use octopus_proto::Event;
 use octopus_proto::ops::{AgentReportSession, HarnessCheck, HarnessSet, HarnessStatus, Harnesses, Revised, TaskFocus};
 use octopus_proto::types::{AGENT_PANEL, AgentStatus, PtyId, TaskId};
 
+use crate::client::Client;
 use crate::program_status::ProgramStatus;
 use crate::store::{Harness, PanelRow, TaskRow};
 use crate::terminals::Terminal;
@@ -154,10 +155,10 @@ impl Server {
         self.save_and_publish(&mut state, &mut row)
     }
 
-    /// Starts the agent of a live task whose agent is not running, in the task's directory once it is there. The login
-    /// shell runs outside the state lock, so a slow profile stalls no other op; the task is read again after it, in
-    /// case another focus or a move landed meanwhile.
-    pub(crate) fn task_focus(&self, op: TaskFocus) -> Result<Revised, Error> {
+    /// Starts the agent of a live task whose agent is not running, in the task's directory once it is there, with the
+    /// flags `client`'s account keeps for its harness. The login shell runs outside the state lock, so a slow profile
+    /// stalls no other op; the task is read again after it, in case another focus or a move landed meanwhile.
+    pub(crate) fn task_focus(&self, client: &Client, op: TaskFocus) -> Result<Revised, Error> {
         let (directory, harness) = {
             let (mut state, row) = self.ready_task(&op.task, |row| row.state.is_live())?;
             if !row.state.is_live() {
@@ -177,7 +178,10 @@ impl Server {
         }
         state.forget_agent(&row.id);
         let slot = match started {
-            Some((harness, env)) => self.start_agent(&mut state, &mut row, harness, op.args, env)?,
+            Some((harness, env)) => {
+                let args = [state.agent_flags(client, &row.harness)?, op.args].concat();
+                self.start_agent(&mut state, &mut row, harness, args, env)?
+            }
             None => AgentSlot::HarnessUnknown,
         };
         let rev = state.store.save_task(&mut row)?;
@@ -192,7 +196,7 @@ impl Server {
         state: &mut State,
         row: &mut TaskRow,
         harness: Harness,
-        focus_args: Vec<String>,
+        extra_args: Vec<String>,
         mut env: Vec<(String, String)>,
     ) -> Result<AgentSlot, Error> {
         let directory = PathBuf::from(&row.directory);
@@ -207,7 +211,7 @@ impl Server {
         });
         let argv = std::iter::once(program.to_string_lossy().into_owned())
             .chain(args.iter().map(fill))
-            .chain(focus_args)
+            .chain(extra_args)
             .chain(resume)
             .collect();
         env.extend(harness.env.iter().map(|var| (var.name.clone(), fill(&var.value))));
