@@ -15,10 +15,12 @@
 //! The zoom scales base and float but no page, and leaves the title bar at its height in points, so the traffic lights
 //! stay on its midline. The UI measures in its CSS pixels; every rect becomes points here, at the native boundary.
 
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Context;
+use serde::Serialize;
 use tauri::utils::config::{LogicalPosition as ConfigPosition, WindowConfig};
 use tauri::webview::WebviewBuilder;
 use tauri::{
@@ -31,11 +33,38 @@ use octopus_shell::ui::{
     Bounds, FILE_DRAG_EVENT, FOCUSED_EVENT, FileDrag, Floated, Native, SHOWN_EVENT, UiStore, Viewport,
 };
 use octopus_shell::{Offered, lock};
+use ts_rs::TS;
 
 pub(crate) const BASE: &str = octopus_shell::served_files::BASE_WEBVIEW;
 /// How often the window is asked whether it is minimized or hidden; macOS sends no event for either.
 const SHOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 pub(crate) const FLOAT: &str = octopus_shell::served_files::FLOAT_WEBVIEW;
+/// The pointer as the float layer's page hears it from the app: a page hears the pointer only over its own input
+/// rects, so it would miss a pointer that left before its rects took it.
+pub(crate) const POINTER_EVENT: &str = "float_pointer";
+
+/// Where the pointer is over the window, in points from its top-left corner, sent whenever it crosses into or out of
+/// the float layer's input rects and whenever those rects change.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, TS)]
+pub(crate) struct FloatPointer {
+    pub x: f64,
+    pub y: f64,
+}
+
+thread_local! {
+    /// Carries the pointer to the thread that tells the float layer's page, once that page exists.
+    static TELL: OnceCell<mpsc::Sender<FloatPointer>> = const { OnceCell::new() };
+}
+
+/// Tells the float layer's page where the pointer is, in points of the window; runs on the main thread. Another
+/// thread emits it: the main thread reads the pointer while tauri holds a webview's lock, which an emit takes again.
+fn tell_pointer(x: f64, y: f64) {
+    TELL.with(|tell| {
+        if let Some(tell) = tell.get() {
+            let _emitter_gone_with_the_app = tell.send(FloatPointer { x, y });
+        }
+    });
+}
 
 /// The rect in window points.
 fn points(bounds: Bounds, zoom: Zoom) -> Bounds {
@@ -190,6 +219,10 @@ impl Layers {
         let float = add_child(&window, float, Some(cover))?;
         host::adopt_float(&float, cover)?;
         float.set_zoom(native.zoom.scale())?;
+        let (tell, told) = mpsc::channel();
+        let app = window.app_handle().clone();
+        std::thread::spawn(move || told.into_iter().for_each(|at| octopus_shell::emit(&app, POINTER_EVENT, at)));
+        float.with_webview(move |_| TELL.with(|cell| assert!(cell.set(tell).is_ok(), "one float layer")))?;
         #[cfg(target_os = "macos")]
         {
             let ui = Arc::clone(&ui);
@@ -394,6 +427,10 @@ mod host {
         webview: gtk::Widget,
         rect: Cell<Rectangle>,
         bodies: RefCell<Region>,
+        /// The rects of the window that take the pointer, in points.
+        input: RefCell<Vec<Bounds>>,
+        /// Whether the pointer was in `input` when the page was last told.
+        inside: Cell<Option<bool>>,
     }
 
     thread_local! {
@@ -508,6 +545,14 @@ mod host {
             overlay.add_overlay(&viewport);
             overlay.set_overlay_pass_through(&viewport, true);
             viewport.show();
+            widget.connect_enter_notify_event(|_, _| {
+                tell(false);
+                gtk::glib::Propagation::Proceed
+            });
+            widget.connect_leave_notify_event(|_, _| {
+                tell(false);
+                gtk::glib::Propagation::Proceed
+            });
             widget.connect_draw(|_, cr| {
                 FLOAT.with(|float| {
                     let bodies = float.get().expect("the float webview is adopted").bodies.borrow();
@@ -524,6 +569,8 @@ mod host {
                 webview: widget,
                 rect: Cell::new(whole(bounds)),
                 bodies: RefCell::new(Region::create()),
+                input: RefCell::new(Vec::new()),
+                inside: Cell::new(None),
             };
             arrange(&float);
             FLOAT.with(|cell| assert!(cell.set(float).is_ok(), "one float webview"));
@@ -561,10 +608,39 @@ mod host {
                 let float = float.get().expect("the float webview is adopted");
                 let bodies = surfaces.iter().flat_map(|surface| rounded(surface.body, surface.radius));
                 float.bodies.replace(region(bounds, bodies));
+                float.input.replace(surfaces.iter().map(|surface| surface.input).collect());
                 arrange(float);
             });
             widget.queue_draw();
+            tell(true);
         })
+    }
+
+    /// Tells the float page where the pointer is when it crossed into or out of the input rects since the page was
+    /// last told, or whenever `always`. GTK tells the float webview when the pointer crosses its input shape, but not
+    /// when a new shape leaves the pointer over the same child.
+    fn tell(always: bool) {
+        let overlay = overlay();
+        let Some(window) = overlay.window() else { return };
+        let Some(pointer) = window.display().default_seat().and_then(|seat| seat.pointer()) else { return };
+        let (_, x, y, _) = window.device_position_double(&pointer);
+        let (x, y) = if overlay.has_window() {
+            (x, y)
+        } else {
+            let at = overlay.allocation();
+            (x - f64::from(at.x()), y - f64::from(at.y()))
+        };
+        FLOAT.with(|float| {
+            let Some(float) = float.get() else { return };
+            let inside = float
+                .input
+                .borrow()
+                .iter()
+                .any(|rect| x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height);
+            if float.inside.replace(Some(inside)) != Some(inside) || always {
+                super::tell_pointer(x, y);
+            }
+        });
     }
 
     /// The overlay restacks its children's windows in its order on every allocation.
@@ -588,11 +664,12 @@ mod host {
 /// so AppKit hands those points to the view beneath, and an observer passes an event on only while its webview is
 /// the topmost view under the pointer, so only that webview tracks the pointer and sets the cursor. The float webview
 /// also gets the first move after it stops being topmost: that move lands in its own transparent area, which shows
-/// its page that the pointer left its surfaces.
+/// its page that the pointer left its surfaces. Every webview's events pass these gates, so they also tell the float
+/// page each time the pointer crosses into or out of its input rects, and new rects tell it where the pointer is.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod pointer {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::OnceLock;
@@ -619,6 +696,8 @@ mod pointer {
         static FLOAT: RefCell<Option<(Retained<NSView>, Vec<Bounds>)>> = const { RefCell::new(None) };
         /// Whether each observer's webview was topmost at the last pointer event the observer saw, by address.
         static TOPMOST: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+        /// Whether the pointer was in the float webview's input rects when its page was last told.
+        static INSIDE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     /// Puts `gate` in place of `class`'s implementation of `selector`, and keeps the one it replaced in `saved`.
@@ -665,6 +744,26 @@ mod pointer {
                 *taken = local.collect();
             }
         });
+        tell(true);
+    }
+
+    /// Tells the float page where the pointer is when it crossed into or out of the input rects since the page was
+    /// last told, or whenever `always`.
+    fn tell(always: bool) {
+        let read = FLOAT.with_borrow(|float| {
+            let (float, input) = float.as_ref()?;
+            let window = float.window()?;
+            let at = window.mouseLocationOutsideOfEventStream();
+            let CGPoint { x, y } = float.convertPoint_fromView(at, None);
+            let inside = input
+                .iter()
+                .any(|rect| x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height);
+            Some((at.x, window.contentView()?.frame().size.height - at.y, inside))
+        });
+        let Some((x, y, inside)) = read else { return };
+        if INSIDE.replace(Some(inside)) != Some(inside) || always {
+            super::tell_pointer(x, y);
+        }
     }
 
     unsafe extern "C-unwind" fn hit_test(view: &NSView, selector: Sel, point: CGPoint) -> *mut NSView {
@@ -712,6 +811,7 @@ mod pointer {
             // SAFETY: the arguments AppKit passed.
             unsafe { forward(&WEBKIT_MOUSE_MOVED, observer, selector, event) }
         }
+        tell(false);
     }
 
     unsafe extern "C-unwind" fn mouse_entered(observer: &AnyObject, selector: Sel, event: &NSEvent) {
@@ -721,6 +821,7 @@ mod pointer {
             // SAFETY: the arguments AppKit passed.
             unsafe { forward(&WEBKIT_MOUSE_ENTERED, observer, selector, event) }
         }
+        tell(false);
     }
 
     unsafe extern "C-unwind" fn mouse_exited(observer: &AnyObject, selector: Sel, event: &NSEvent) {
@@ -728,6 +829,7 @@ mod pointer {
             // SAFETY: the arguments AppKit passed.
             unsafe { forward(&WEBKIT_MOUSE_EXITED, observer, selector, event) }
         }
+        tell(false);
     }
 
     fn observes_topmost_view(observer: &AnyObject, event: &NSEvent) -> bool {

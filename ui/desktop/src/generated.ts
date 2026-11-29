@@ -1,6 +1,8 @@
 // Rendered from the Rust types by `cargo run -p octopus-desktop --example types`. Edit those, not this.
 import type { Bounds } from "@octopus/shared/generated.ts";
 
+export type FloatPointer = { x: number, y: number, };
+
 export type Hovered = { link: string, page: Bounds, };
 
 export type Outside = "reveal" | "open";
@@ -41,7 +43,7 @@ export const FLOAT_LAYER = "float" as const;
 
 export const TITLE_H = 38.0 as const;
 
-export const EVENTS = {"browserHovered":"browser_hovered","menuCommand":"menu_command","setup":"setup","showApp":"show_app","showDrive":"show_drive","showEnd":"show_end","showPlay":"show_play","showPointer":"show_pointer","showSpot":"show_spot"} as const;
+export const EVENTS = {"browserHovered":"browser_hovered","floatPointer":"float_pointer","menuCommand":"menu_command","setup":"setup","showApp":"show_app","showDrive":"show_drive","showEnd":"show_end","showPlay":"show_play","showPointer":"show_pointer","showSpot":"show_spot"} as const;
 
 export const TOUR = {"project":"tidewatch","server":"tidepool","task":"Add a weekly tide chart"} as const;
 

@@ -1,4 +1,4 @@
-import { createEffect, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { backend } from "@octopus/shared/backend.ts";
 import type { Column, Section } from "@octopus/shared/generated.ts";
 import { Glyph, statusWord } from "@octopus/shared/Glyph.tsx";
@@ -16,6 +16,8 @@ import {
   liftSection,
 } from "@octopus/shared/liftTasks.ts";
 import { type Within } from "@octopus/shared/lift.ts";
+import { desktopEvents } from "./backend";
+import type { FloatPointer } from "./generated";
 import { liftOnDrag } from "./lift";
 import { Group } from "./Group";
 import { swatchColor } from "@octopus/shared/tokens.ts";
@@ -30,6 +32,8 @@ import {
   isOpen,
   noWorkspaceAnywhere,
   openTask,
+  report,
+  scale,
   sections,
   servers,
   serverLabel,
@@ -207,44 +211,53 @@ function ServerName(props: { name: string }) {
   );
 }
 
+/** Whether the pointer has been in the shown sidebar's column since the sidebar last showed. */
+let entered = false;
+
+/** Shows the sidebar under the pointer on the window's left edge, which the sidebar's column holds. */
+export function revealUnderPointer() {
+  entered = true;
+  showSidebar(true);
+}
+
 /**
  * The unpinned sidebar goes once the pointer leaves its column, which runs from the window's left edge to the
- * sidebar's right edge, so a pointer resting on the edge that revealed it keeps it open. A modal's scrim takes the
- * pointer without it leaving, so a pointer that was in the column when a modal opened leaves it when the modal closes
- * somewhere off the column. The sidebar stays while it holds the keyboard or a lifted task, and goes when it lets go
- * if the pointer left meanwhile. Hiding forgets the pointer, as a column that stops taking it under a still pointer never sees it
- * leave.
+ * sidebar's right edge, so a pointer resting on the edge that revealed it keeps it open. The app tells this layer where
+ * the pointer is whenever it crosses into or out of the layer's input and whenever that input changes, so a pointer
+ * that left before the column took it is still heard leaving. The sidebar goes only once the pointer has been in its
+ * column, so ⌘\ shows it under a pointer elsewhere until the pointer passes through. It stays while it holds the
+ * keyboard or a lifted task, or a modal is open, and goes when they let go if the pointer is off it then.
  */
 function autohide(column: HTMLElement) {
-  let hovered = false;
-  let movedTo: PointerEvent | null = null;
-  const track = (event: PointerEvent) => (movedTo = event);
-  document.addEventListener("pointermove", track);
-  onCleanup(() => document.removeEventListener("pointermove", track));
-  const inColumn = ({ clientX: x, clientY: y }: PointerEvent) => {
+  const [at, setAt] = createSignal<FloatPointer | null>(null);
+  const unlisten = desktopEvents.floatPointer((point) => {
+    if (!ui.sidebar) return;
+    const zoom = scale(ui.prefs);
+    setAt({ x: point.x / zoom, y: point.y / zoom });
+  });
+  onCleanup(() => unlisten.then((stop) => stop(), report));
+  const inColumn = ({ x, y }: FloatPointer) => {
     const { offsetLeft: left, offsetTop: top, offsetWidth: width, offsetHeight: height } = column;
     return x >= left && x < left + width && y >= top && y < top + height;
   };
-  const leave = () => {
-    hovered = false;
-    if (!held()) showSidebar(false);
-  };
   const settled = () => ui.modal === null && !holdsKeyboard() && !lifting();
-  createEffect(() => {
-    if (!ui.sidebar) hovered = false;
-  });
   createEffect(
     on(
-      settled,
-      (free) => {
-        if (free && hovered && movedTo !== null && !inColumn(movedTo)) leave();
-        movedTo = null;
+      () => ui.sidebar,
+      (shown) => {
+        if (shown) return;
+        entered = false;
+        setAt(null);
       },
       { defer: true },
     ),
   );
-  column.addEventListener("pointerenter", () => (hovered = true));
-  column.addEventListener("pointerleave", () => hovered && settled() && leave());
+  createEffect(() => {
+    const point = at();
+    if (!ui.sidebar || held() || point === null) return;
+    if (inColumn(point)) entered = true;
+    else if (entered && settled()) showSidebar(false);
+  });
 }
 
 /**

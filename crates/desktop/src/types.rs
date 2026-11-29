@@ -8,7 +8,7 @@ use ts_rs::Config;
 
 use crate::browser::{HOVERED_EVENT, Hovered};
 use crate::commands::Outside;
-use crate::layers::{FLOAT, title_bar_height};
+use crate::layers::{FLOAT, FloatPointer, POINTER_EVENT as FLOAT_POINTER_EVENT, title_bar_height};
 use crate::menu::{COMMAND_EVENT, MenuCommand, MenuGroup, MenuKey};
 use crate::setup::{Progress, SETUP_EVENT, SetupView};
 use crate::show::{
@@ -23,6 +23,7 @@ pub fn render() -> String {
     let config = Config::default().with_large_int("number");
     let declarations = octopus_shell::declarations!(
         &config,
+        FloatPointer,
         Hovered,
         Outside,
         MenuCommand,
@@ -40,6 +41,7 @@ pub fn render() -> String {
     );
     let events = json!({
         "browserHovered": HOVERED_EVENT,
+        "floatPointer": FLOAT_POINTER_EVENT,
         "menuCommand": COMMAND_EVENT,
         "setup": SETUP_EVENT,
         "showApp": APP_EVENT,

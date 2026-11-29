@@ -12,10 +12,10 @@ import { NewTask } from "@octopus/shared/NewTask.tsx";
 import { JoinAccount, PairServer } from "@octopus/shared/PairServer.tsx";
 import { Palette } from "@octopus/shared/Palette.tsx";
 import { Shortcuts } from "@octopus/shared/Shortcuts.tsx";
-import { Sidebar } from "./Sidebar";
+import { revealUnderPointer, Sidebar } from "./Sidebar";
 import { holdsKeyboard } from "@octopus/shared/SidebarControls.tsx";
 import { Toast, toasting } from "@octopus/shared/Toast.tsx";
-import { act, model, openView, report, serverView, showModal, showSidebar, ui, uiAct } from "@octopus/shared/state.ts";
+import { act, model, openView, report, serverView, showModal, ui, uiAct } from "@octopus/shared/state.ts";
 import { dormant } from "@octopus/shared/Glyph.tsx";
 import { windowShown } from "@octopus/shared/terminalSession.ts";
 import { FirstOpen, FirstOpenFloat } from "./FirstOpen";
@@ -204,8 +204,6 @@ export function Docked() {
         <Board />
       </div>
       <StatusBar />
-      {/* A pointer back from a page reaches the edge with no pointerenter, as this webview never saw it leave. */}
-      <div class="edge" classList={{ handle: !ui.sidebar }} onPointerMove={() => ui.sidebar || showSidebar(true)} />
       <FirstOpen />
     </div>
   );
@@ -215,6 +213,23 @@ export function Docked() {
 function FloatingToast() {
   const toast = floating({ name: "toast", modal: () => false, out: toasting });
   return <Toast ref={(element) => toast.ref(element, null)} />;
+}
+
+/**
+ * The strip at the window's left edge, which shows the hidden sidebar once the pointer moves on it. It floats, so the
+ * layer that holds the sidebar holds the pointer from the moment the pointer reveals it. A pointer back from a page
+ * reaches it with no pointerenter, as this webview never saw the pointer leave.
+ */
+function Edge() {
+  const edge = floating({ name: "edge", modal: () => false, out: () => !ui.sidebar });
+  return (
+    <div
+      ref={(element) => edge.ref(element)}
+      class="edge"
+      classList={{ handle: !ui.sidebar }}
+      onPointerMove={() => ui.sidebar || revealUnderPointer()}
+    />
+  );
 }
 
 /** The link under the pointer shows at the page's bottom-left corner, over the page, at most half its width. */
@@ -279,6 +294,7 @@ export function Floating() {
     <div class="float-layer" style={{ width: `${ui.viewport.width}px`, height: `${ui.viewport.height}px` }}>
       <FirstOpenFloat />
       <PageStatus />
+      <Edge />
       <Sidebar floats={sidebar.ref} shown={sidebar.shown()} />
       <Show when={!ui.sidebar}>
         <FloatingToast />

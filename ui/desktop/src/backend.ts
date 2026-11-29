@@ -5,6 +5,7 @@ import type { BrowserId, Go, OnScreen, TaskRef } from "@octopus/shared/generated
 import {
   COMMANDS,
   EVENTS,
+  type FloatPointer,
   type Hovered,
   type MenuGroup,
   type MenuKey,
@@ -46,6 +47,7 @@ export const desktop = {
 
 export const desktopEvents = {
   browserHovered: on<Hovered | null>(EVENTS.browserHovered),
+  floatPointer: on<FloatPointer>(EVENTS.floatPointer),
   menuCommand: on<MenuKey>(EVENTS.menuCommand),
   setup: on<SetupView | null>(EVENTS.setup),
   showDrive: on<ShowDrive>(EVENTS.showDrive),
