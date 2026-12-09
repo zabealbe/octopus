@@ -5,6 +5,7 @@ pub mod client_menu;
 mod commands;
 pub mod hub;
 pub mod microphone;
+mod page_hosts;
 pub mod served_files;
 pub mod task_lists;
 mod task_view;

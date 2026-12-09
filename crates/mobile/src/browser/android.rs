@@ -1,18 +1,15 @@
 //! Android draws each page in an `android.webkit.WebView` that `BrowserPlugin.kt` makes and places beside the app's
-//! own webview. The plugin tells of each page through one channel: every change of the page, each navigation of its
-//! main frame, which waits until it is allowed, and each request a file page makes, which waits for the bytes its
-//! server reads.
+//! own webview. The plugin tells of each page through one channel: every change of the page, and each navigation of its
+//! main frame, which waits until it is allowed.
 
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use anyhow::Context;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use octopus_client::door::Entrance;
+use octopus_shell::browsing::{BrowserPages, Heading};
 use octopus_shell::webkit::{self, Go, PhoneChange};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use tauri::http::header;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::plugin::{PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Wry};
@@ -48,13 +45,6 @@ enum Told {
         key: String,
         url: String,
     },
-    /// A file page asks for a file, and waits for `answer`.
-    Asked {
-        id: u64,
-        url: String,
-        method: String,
-        range: Option<String>,
-    },
 }
 
 #[derive(Serialize)]
@@ -72,17 +62,15 @@ struct Watching {
 struct Headed {
     id: u64,
     allowed: bool,
+    /// The URL the view loads in place of a navigation that is not allowed.
+    instead: Option<String>,
 }
 
-/// A file's bytes in base64, as the plugin's commands carry JSON.
 #[derive(Serialize)]
-struct Answer {
-    id: u64,
-    status: u16,
-    reason: &'static str,
-    kind: String,
-    headers: BTreeMap<String, String>,
-    body: String,
+struct Enter {
+    port: u16,
+    user: &'static str,
+    password: String,
 }
 
 #[derive(Serialize)]
@@ -138,6 +126,9 @@ pub(crate) fn set_up(app: &tauri::App) -> anyhow::Result<()> {
     let Watching { draws } =
         app.state::<Pages>().0.run_mobile_plugin("watch", Watch { told: channel }).context("watch the pages")?;
     DRAWS.set(draws).expect("the app sets up once");
+    if draws {
+        follow_door(app)?;
+    }
     let app = app.handle().clone();
     tauri::async_runtime::spawn(async move {
         while let Some(told) = told.recv().await {
@@ -147,45 +138,41 @@ pub(crate) fn set_up(app: &tauri::App) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lets every page in at the door, before any loads, and again each time the door moves.
+fn follow_door(app: &tauri::App) -> anyhow::Result<()> {
+    let mut entrance = app.state::<BrowserPages>().entrance();
+    let first = enter(&entrance.borrow_and_update());
+    app.state::<Pages>().0.run_mobile_plugin::<IgnoredAny>("enter", first).context("let the pages in at the door")?;
+    let app = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        while entrance.changed().await.is_ok() {
+            let moved = enter(&entrance.borrow_and_update());
+            if let Err(error) = done(&app, "enter", moved).await {
+                eprintln!("octopus app: {error}");
+            }
+        }
+    });
+    Ok(())
+}
+
+fn enter(Entrance { port, user, password }: &Entrance) -> Enter {
+    Enter { port: *port, user, password: password.clone() }
+}
+
 async fn hear(app: &AppHandle, told: Told) {
     match told {
-        Told::Changed { key, change } => super::changed(app, &key, change).await,
+        Told::Changed { key, change } => super::changed(app, &key, change),
         Told::Heading { id, key, url } => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let allowed = super::heading(&app, &key, &url).await;
-                reply(&app, "headed", Headed { id, allowed }).await;
-            });
-        }
-        Told::Asked { id, url, method, range } => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let answer = answer(&app, id, &url, &method, range.as_deref()).await;
-                reply(&app, "answer", answer).await;
-            });
+            let (allowed, instead) = match super::heading(app, &key, &url) {
+                Heading::Goes => (true, None),
+                Heading::Stays => (false, None),
+                Heading::Instead(page) => (false, Some(page.into())),
+            };
+            if let Err(error) = done(app, "headed", Headed { id, allowed, instead }).await {
+                eprintln!("octopus app: {error}");
+            }
         }
     }
-}
-
-async fn reply(app: &AppHandle, command: &str, args: impl Serialize) {
-    if let Err(error) = done(app, command, args).await {
-        eprintln!("octopus app: {error}");
-    }
-}
-
-async fn answer(app: &AppHandle, id: u64, url: &str, method: &str, range: Option<&str>) -> Answer {
-    let reply = super::serve(app, url, method, range).await;
-    let text = |value: &header::HeaderValue| value.to_str().map(str::to_owned).ok();
-    let kind = reply.headers().get(header::CONTENT_TYPE).and_then(text).unwrap_or_default();
-    let headers = reply
-        .headers()
-        .iter()
-        .filter(|(name, _)| *name != header::CONTENT_TYPE)
-        .filter_map(|(name, value)| Some((name.to_string(), text(value)?)))
-        .collect();
-    let status = reply.status();
-    let reason = status.canonical_reason().expect("a file page is answered with a standard status");
-    Answer { id, status: status.as_u16(), reason, kind, headers, body: STANDARD.encode(reply.body()) }
 }
 
 pub(super) async fn draws(_: &AppHandle) -> Result<bool, String> {

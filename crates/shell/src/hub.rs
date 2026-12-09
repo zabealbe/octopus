@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use octopus_client::cache::{Cache, PushEffect};
 use octopus_client::servers::{self, Address, Config, Server, Servers};
-use octopus_client::tunnel::{Tunnel, listen_on_localhost, loopback_port, shares_loopback};
 use octopus_client::{CallError, Connection, Identity};
 use octopus_proto::account::{Account, Change, Link as AccountLink};
 use octopus_proto::device::PublicKey;
@@ -15,7 +14,7 @@ use octopus_proto::settings::{Current, Settings};
 use octopus_proto::types::{Color, Listening, LockHolder, Task, Workspace, WorkspaceId};
 use octopus_proto::{Event, Op, Push, now};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Manager};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use ts_rs::TS;
@@ -98,8 +97,6 @@ pub(crate) struct FilesChanged {
 struct Link {
     address: Address,
     connection: Option<Arc<Connection>>,
-    /// Whether the server's machine shares this client's loopback, as the last session's probe found.
-    shares_loopback: bool,
     problem: Option<String>,
     since: i64,
     /// When the link last lost a connection it held, on a clock that only moves forward.
@@ -338,16 +335,7 @@ impl Hub {
         });
         state.links.insert(
             name,
-            Link {
-                address,
-                connection: None,
-                shares_loopback: false,
-                problem: None,
-                since: now(),
-                dropped: None,
-                resyncs,
-                supervisor,
-            },
+            Link { address, connection: None, problem: None, since: now(), dropped: None, resyncs, supervisor },
         );
         self.servers_changed.notify_one();
     }
@@ -381,17 +369,9 @@ impl Hub {
             }
         };
         let mut refresh = tokio::time::interval(RTT_REFRESH);
-        let mut probe = std::pin::pin!(shares_loopback(&connection));
-        let mut probed = false;
         loop {
             tokio::select! {
                 closed = connection.closed() => return Ok(closed),
-                shared = &mut probe, if !probed => {
-                    probed = true;
-                    if let Some(link) = lock(&self.state).links.get_mut(&server.name) {
-                        link.shares_loopback = shared.unwrap_or(false);
-                    }
-                }
                 push = pushes.recv() => match push {
                     Ok(Push { event: Event::AccountUpdated { account }, .. })
                         if account == self.me.account.account().id() =>
@@ -628,29 +608,12 @@ impl Hub {
         self.until_reachable(&dropped, tokio::time::Instant::now() + RECONNECT_PATIENCE).await;
     }
 
-    /// Whether the server runs on another machine, where its ports are reached through a tunnel.
-    pub fn is_another_machine(&self, server: &str) -> bool {
-        lock(&self.state).links.get(server).is_some_and(|link| matches!(link.address, Address::Remote { .. }))
-    }
-
-    /// The port a page reaches through a tunnel: a loopback port of a server whose loopback is not this client's.
-    pub fn tunneled_port(&self, server: &str, page: &Url) -> Option<u16> {
-        let shared = lock(&self.state).links.get(server).is_some_and(|link| link.shares_loopback);
-        loopback_port(page).filter(|_| self.is_another_machine(server) && !shared)
-    }
-
-    /// Carries this client's `localhost:<port>` to the same port on `server`'s machine.
-    pub async fn tunnel(self: &Arc<Self>, server: &str, port: u16) -> Result<Tunnel, String> {
-        let listeners = listen_on_localhost(port).await.map_err(|error| error.to_string())?;
-        let (hub, dialed) = (Arc::clone(self), server.to_string());
-        Ok(Tunnel::new(
-            port,
-            listeners,
-            Arc::new(move || {
-                let (hub, dialed) = (Arc::clone(&hub), dialed.clone());
-                Box::pin(async move { hub.connected(&dialed).await })
-            }),
-        ))
+    /// The key of a server on another machine, where its loopback is not this client's.
+    pub fn key_elsewhere(&self, server: &str) -> Option<PublicKey> {
+        match &lock(&self.state).links.get(server)?.address {
+            Address::Remote { key, .. } => Some(*key),
+            Address::Local { .. } => None,
+        }
     }
 
     fn connection(&self, server: &str) -> Result<Arc<Connection>, String> {

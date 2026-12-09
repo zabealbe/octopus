@@ -10,8 +10,8 @@ use objc2::msg_send;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_ui_kit::{UIColor, UIScrollView, UIView};
-use octopus_shell::webkit::{self, Asked, Embedder, Go, Page};
-use tauri::async_runtime::block_on;
+use octopus_shell::browsing::BrowserPages;
+use octopus_shell::webkit::{Embedder, Go, Page};
 use tauri::{AppHandle, Manager};
 
 use super::Placed;
@@ -48,6 +48,11 @@ fn native(page: &Page) -> &UIView {
     unsafe { &*std::ptr::from_ref::<AnyObject>(page.native()).cast::<UIView>() }
 }
 
+pub(crate) fn set_up(app: &tauri::App) -> anyhow::Result<()> {
+    octopus_shell::webkit::follow_door(app.handle(), app.state::<BrowserPages>().entrance());
+    Ok(())
+}
+
 pub(super) async fn draws(_: &AppHandle) -> Result<bool, String> {
     Ok(true)
 }
@@ -55,31 +60,18 @@ pub(super) async fn draws(_: &AppHandle) -> Result<bool, String> {
 /// A page with nothing loaded, hidden among the app's webview's siblings. Its downloads land in the app's Documents
 /// folder, which the Files app shows as the app's own.
 fn make(app: &AppHandle, app_view: &UIView, key: &str) -> Result<Page, String> {
-    let (heading, asking, changing) = (app.clone(), app.clone(), app.clone());
+    let (heading, changing) = (app.clone(), app.clone());
     let (headed, changed) = (key.to_string(), key.to_string());
     let embedder = Embedder {
-        allows: Box::new(move |url| block_on(super::heading(&heading, &headed, url))),
-        serve: Box::new(move |asked| serve(&asking, asked)),
+        heads: Box::new(move |url| super::heading(&heading, &headed, url)),
         folder: app.path().document_dir().map_err(|error| error.to_string())?,
         folder_label: "Files › octopus".to_string(),
     };
-    let page = Page::new(embedder, move |change| block_on(super::changed(&changing, &changed, change)));
+    let page = Page::new(embedder, move |change| super::changed(&changing, &changed, change));
     let parent = app_view.superview().ok_or("the app's webview is in no window")?;
     native(&page).setHidden(true);
     parent.addSubview(native(&page));
     Ok(page)
-}
-
-/// Answers a file page's request off the main thread, which WebKit hears the answer on.
-fn serve(app: &AppHandle, asked: Asked) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let Asked { id, url, method, range } = asked;
-        let reply = super::serve(&app, &url, &method, range.as_deref()).await;
-        if let Err(error) = app.run_on_main_thread(move || webkit::answer(id, reply)) {
-            eprintln!("octopus app: answer {url}: {error}");
-        }
-    });
 }
 
 pub(super) async fn load(app: &AppHandle, key: &str, url: &str) -> Result<(), String> {

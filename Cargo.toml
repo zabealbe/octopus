@@ -17,11 +17,16 @@ octopus-desktop = { path = "crates/desktop" }
 # Exact: iroh parses untrusted traffic before octopus authenticates a peer, so a bump is a reviewed change. No
 # portmapper, so no router is asked to open a port.
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
+# iroh's own QUIC, at the version iroh resolves to: iroh exports the congestion controller trait and no controller.
+noq-proto = { version = "=1.4.0", default-features = false }
 iroh-relay = { version = "=1.4.1", default-features = false, features = ["server"] }
 anyhow = "1.0.104"
 base64 = "0.22.1"
+bytes = "1.12.1"
 block2 = "0.6.2"
 dirs = "7.0.0"
+getrandom = "0.3.4"
+percent-encoding = "2.3.2"
 nix = "0.31.3"
 objc2 = "0.6.5"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }

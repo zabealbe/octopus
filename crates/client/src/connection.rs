@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow};
 use octopus_proto::account::Change;
 use octopus_proto::device::DeviceKey;
 use octopus_proto::ops::{AccountSync, Hosted, SessionHello, SessionPing};
-use octopus_proto::remote::{Connection as RemoteConnection, Dialer};
+use octopus_proto::remote::{self, Connection as RemoteConnection, Dialer};
 use octopus_proto::types::{LockHolder, ReadDir, Stream, TaskId};
 use octopus_proto::{Error, FileSize, Op, Outcome, Push, Request, ServerFrame, StreamHeader, line, local, lock};
 use serde_json::Value;
@@ -23,7 +23,7 @@ use crate::servers::Address;
 
 const PUSH_BACKLOG: usize = 4096;
 const HEARTBEAT: Duration = Duration::from_secs(2);
-/// A server that has not answered a ping by then is treated as gone, so the client reconnects.
+/// A server that has sent nothing for that long after a ping is treated as gone, so the client reconnects.
 const HEARTBEAT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// This client as servers know it: its name, the key it pairs with, its account, and the iroh endpoint new dials go
@@ -126,17 +126,34 @@ enum Link {
 }
 
 impl Link {
-    async fn open(&self) -> std::io::Result<DataStream> {
+    /// Opens a stream, which lets the link's other streams send first when it is `bulk`.
+    async fn open(&self, bulk: bool) -> std::io::Result<DataStream> {
         match self {
             Self::Local(socket) => Ok(Box::new(local::connect(socket).await?)),
             Self::Remote { connection, .. } => {
                 let (send, receive) = connection.open_bi().await?;
+                if bulk {
+                    remote::send_last(&send);
+                }
                 Ok(Box::new(tokio::io::join(receive, send)))
             }
             Self::Demo(line) => Ok(line.open()),
         }
     }
+
+    /// Counts what the server has sent on every stream, where a ping's answer may wait behind it.
+    fn heard(&self) -> Heard {
+        match self {
+            Self::Remote { connection, .. } => {
+                let connection = connection.clone();
+                Box::new(move || connection.stats().frame_rx.stream)
+            }
+            Self::Local(_) | Self::Demo(_) => Box::new(|| 0),
+        }
+    }
 }
+
+type Heard = Box<dyn Fn() -> u64 + Send + Sync>;
 
 struct Control {
     write: tokio::sync::Mutex<WriteHalf<DataStream>>,
@@ -145,6 +162,7 @@ struct Control {
     /// Why the connection closed, once it has.
     closed: watch::Sender<Option<String>>,
     rtt: Mutex<Option<Duration>>,
+    heard: Heard,
 }
 
 impl Control {
@@ -154,24 +172,25 @@ impl Control {
         lock(&self.pending).clear();
     }
 
-    /// Records the round trip of a ping the server answers within `patience`, and closes the connection otherwise;
-    /// resolves to whether it answered.
+    /// Records the round trip of a ping once the server answers it, and closes the connection once the server has sent
+    /// nothing for `patience`; resolves to whether it answered.
     async fn ping(&self, patience: Duration) -> bool {
         let sent = Instant::now();
-        match tokio::time::timeout(patience, self.call(&SessionPing {})).await {
-            Ok(Ok(_)) => {
-                *lock(&self.rtt) = Some(sent.elapsed());
-                true
+        let mut answer = std::pin::pin!(self.call(&SessionPing {}));
+        let mut heard = (self.heard)();
+        let problem = loop {
+            match tokio::time::timeout(patience, &mut answer).await {
+                Ok(Ok(_)) => {
+                    *lock(&self.rtt) = Some(sent.elapsed());
+                    return true;
+                }
+                Ok(Err(error)) => break format!("a ping failed: {error:#}"),
+                Err(_) if (self.heard)() == heard => break format!("no ping answer within {patience:?}"),
+                Err(_) => heard = (self.heard)(),
             }
-            Ok(Err(error)) => {
-                self.close(format!("a ping failed: {error:#}"));
-                false
-            }
-            Err(_) => {
-                self.close(format!("no ping answer within {patience:?}"));
-                false
-            }
-        }
+        };
+        self.close(problem);
+        false
     }
 
     async fn call<O: Op>(&self, op: &O) -> Result<O::Ok, CallError> {
@@ -286,7 +305,7 @@ impl Connection {
                 Link::Remote { connection, _dialer: dialer }
             }
         };
-        let stream = link.open().await.with_context(|| format!("connect {address}"))?;
+        let stream = link.open(false).await.with_context(|| format!("connect {address}"))?;
         let (read, write) = tokio::io::split(stream);
         let (closed, _) = watch::channel(None);
         let control = Arc::new(Control {
@@ -295,6 +314,7 @@ impl Connection {
             next_id: AtomicU64::new(1),
             closed,
             rtt: Mutex::default(),
+            heard: link.heard(),
         });
         let (pushes, _) = broadcast::channel(PUSH_BACKLOG);
         let reader = Task(tokio::spawn(read_frames(read, Arc::downgrade(&control), pushes.clone())));
@@ -365,7 +385,7 @@ impl Connection {
 
     async fn open(&self, stream: &Stream) -> Result<(Value, DataStream), CallError> {
         let header = StreamHeader { open: stream.clone(), client: self.client.clone() };
-        let mut opened = self.link.open().await.context("open the stream")?;
+        let mut opened = self.link.open(stream.is_bulk()).await.context("open the stream")?;
         match octopus_proto::frames::open(&mut opened, &header).await.context("open the stream")? {
             Outcome::Ok(reply) => Ok((reply, opened)),
             Outcome::Err(error) => Err(CallError::Server(error)),

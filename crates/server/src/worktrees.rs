@@ -240,6 +240,8 @@ impl Server {
         let directory = PathBuf::from(&row.directory);
         let (changes, task, root) = (self.file_changes.clone(), row.id.clone(), directory.clone());
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+            // Linux tells of each file opened too, so a client that reads a changed file again would never stop.
+            Ok(event) if event.kind.is_access() => {}
             Ok(event) => {
                 for path in event.paths {
                     let Ok(relative) = path.strip_prefix(&root) else { continue };

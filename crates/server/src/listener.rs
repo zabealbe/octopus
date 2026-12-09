@@ -4,14 +4,14 @@ use std::time::Duration;
 use octopus_proto::device::PublicKey;
 use octopus_proto::local::{self, Listener};
 use octopus_proto::ops::{AccountJoin, Done, PairingPair, SessionHello, SessionPing, WAITING_ON_THE_OS};
-use octopus_proto::remote::{self, Connection, Endpoint};
+use octopus_proto::remote::{self, Connection, Endpoint, SendStream};
 use octopus_proto::types::Stream;
 use octopus_proto::{
     Error, FileSize, Op, Outcome, Request, Response, ServerFrame, StreamHeader, line, parse_args, parse_request,
     request_from,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::client::Client;
@@ -66,13 +66,33 @@ impl Peer {
     }
 }
 
+/// The half of a stream the server writes.
+trait Outgoing: AsyncWrite + Unpin + Send + 'static {
+    /// Lets the connection's other streams send first.
+    fn send_last(&self);
+}
+
+impl Outgoing for SendStream {
+    fn send_last(&self) {
+        remote::send_last(self);
+    }
+}
+
+/// Each local stream is a socket of its own.
+impl Outgoing for WriteHalf<local::Stream> {
+    fn send_last(&self) {}
+}
+
 /// Serves the local socket and iroh at once, with one protocol on both.
 pub async fn serve(server: Arc<Server>, local: Listener, remote: Endpoint) {
     tokio::spawn(every(WORKTREE_SWEEP_INTERVAL, Arc::clone(&server), "worktree sweep", remove_expired_worktrees));
     tokio::spawn(every(RECLAIM_SWEEP_INTERVAL, Arc::clone(&server), "agent reclaim", reclaim_agents));
     tokio::spawn(serve_remote(Arc::clone(&server), remote));
-    local::accept_forever(local, |stream| drop(tokio::spawn(serve_stream(Arc::clone(&server), stream, Peer::Local))))
-        .await
+    local::accept_forever(local, |stream| {
+        let (read, write) = tokio::io::split(stream);
+        tokio::spawn(serve_stream(Arc::clone(&server), read, write, Peer::Local));
+    })
+    .await
 }
 
 async fn serve_remote(server: Arc<Server>, endpoint: Endpoint) {
@@ -118,7 +138,7 @@ async fn serve_remote_connection(
     }
     remote::admit(&connection);
     while let Ok((send, receive)) = connection.accept_bi().await {
-        tokio::spawn(serve_stream(Arc::clone(&server), tokio::io::join(receive, send), Peer::Paired(key)));
+        tokio::spawn(serve_stream(Arc::clone(&server), receive, send, Peer::Paired(key)));
     }
     blocking(&server, move |server| server.untrack(&key, &connection)).await;
 }
@@ -207,8 +227,11 @@ fn respond(id: u64, outcome: Outcome) -> String {
 
 /// A stream's first line opens a data stream; otherwise it is a request that pairs again or, as a `session.hello`,
 /// opens the control frames.
-async fn serve_stream<S: AsyncRead + AsyncWrite + Send + 'static>(server: Arc<Server>, stream: S, peer: Peer) {
-    let (read, mut write) = tokio::io::split(stream);
+async fn serve_stream<R, W>(server: Arc<Server>, read: R, mut write: W, peer: Peer)
+where
+    R: AsyncRead + Unpin + Send,
+    W: Outgoing,
+{
     let mut lines = BufReader::new(read);
     let mut first = String::new();
     if (&mut lines).take(FIRST_LINE_BYTES).read_line(&mut first).await.unwrap_or(0) == 0 {
@@ -217,6 +240,9 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Send + 'static>(server: Arc<Se
     let reply = match serde_json::from_str::<Value>(&first) {
         Ok(value) if value.get("open").is_some() => match serde_json::from_value::<StreamHeader>(value) {
             Ok(header) => {
+                if header.open.is_bulk() {
+                    write.send_last();
+                }
                 return serve_data_stream(server, header.open, peer.stream(header.client), lines, write).await;
             }
             Err(error) => line(&Outcome::Err(Error::invalid(error))),

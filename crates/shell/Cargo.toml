@@ -15,13 +15,14 @@ base64.workspace = true
 cpal = "0.18.2"
 octopus-client.workspace = true
 octopus-proto.workspace = true
-getrandom = "0.3.4"
-percent-encoding = "2.3.2"
+getrandom.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { workspace = true, features = ["devtools", "unstable"] }
 tokio = { workspace = true, features = ["full"] }
 ts-rs.workspace = true
+url.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2.workspace = true

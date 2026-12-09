@@ -59,7 +59,7 @@ pub(crate) fn app_menu(app: AppHandle, groups: Vec<MenuGroup>) -> Result<(), Str
 /// Closes the panel's webview on this client; the panel stays on its server.
 #[tauri::command]
 pub(crate) async fn browser_forget(browsers: Browsing<'_>, at: TaskRef, panel: BrowserId) -> Result<(), String> {
-    browsers.forget(&at, &panel).await
+    browsers.forget(&at, &panel)
 }
 
 /// What this machine does with an entry of a task whose server runs here.
@@ -75,7 +75,7 @@ pub(crate) enum Outside {
 /// Acts on an entry of a task's directory through this machine's own apps, which reach it only when its server runs here.
 #[tauri::command]
 pub(crate) fn file_outside(hub: Hubbed<'_>, at: TaskRef, path: String, how: Outside) -> Result<(), String> {
-    if hub.is_another_machine(&at.server) {
+    if hub.key_elsewhere(&at.server).is_some() {
         return Err(format!("{} runs on another machine", hub.label(&at.server)));
     }
     let relative = Path::new(&path);

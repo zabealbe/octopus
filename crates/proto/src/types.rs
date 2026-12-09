@@ -430,6 +430,14 @@ pub enum ReadDir {
 impl Stream {
     /// The `len` that reads a file to its end.
     pub const TO_END: u64 = u64::MAX;
+
+    /// Whether it carries as many bytes as the connection takes, so it yields to the streams someone types into.
+    pub fn is_bulk(&self) -> bool {
+        match self {
+            Self::Read { .. } | Self::Upload { .. } | Self::Tunnel(_) => true,
+            Self::Pty(_) | Self::Mic(_) => false,
+        }
+    }
 }
 
 /// The audio on a `Stream::Mic`.

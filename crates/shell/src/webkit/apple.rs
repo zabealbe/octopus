@@ -9,17 +9,20 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 #[cfg(any(target_os = "ios", test))]
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[cfg(target_os = "macos")]
 use block2::RcBlock;
-use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
+use objc2::{class, msg_send};
 use objc2_foundation::NSString;
+use octopus_client::door::Entrance;
+use tauri::AppHandle;
+use tokio::sync::watch;
 
 #[cfg(target_os = "macos")]
 use super::DesktopChange as DeviceChange;
@@ -32,6 +35,51 @@ type Watcher = Rc<dyn Fn(Told<DeviceChange>)>;
 thread_local! {
     /// Each watched view's watcher, by the address of its `WKWebView`.
     static WATCHERS: RefCell<HashMap<usize, Watcher>> = RefCell::new(HashMap::new());
+}
+
+#[link(name = "Network", kind = "framework")]
+unsafe extern "C" {
+    fn nw_endpoint_create_host(host: *const c_char, port: *const c_char) -> *mut AnyObject;
+    fn nw_proxy_config_create_socksv5(proxy: *const AnyObject) -> *mut AnyObject;
+    fn nw_proxy_config_set_username_and_password(
+        config: *const AnyObject,
+        user: *const c_char,
+        password: *const c_char,
+    );
+    fn nw_proxy_config_add_match_domain(config: *const AnyObject, domain: *const c_char);
+}
+
+/// Sends every request for a host under `localhost` through the door, and none when the door is shut: a proxy of
+/// Network's fails over to no other way unless it is told to. Runs on the main thread.
+fn enter_by(entrance: &Entrance) {
+    let c = |text: &str| CString::new(text).expect("no NUL in an entrance");
+    let (port, user, password) = (c(&entrance.port.to_string()), c(entrance.user), c(&entrance.password));
+    // SAFETY: Network's constructors return objects the caller owns, and copy the strings they take; WebKit's default
+    // data store, which every page's view uses, copies the array.
+    unsafe {
+        let at = Retained::from_raw(nw_endpoint_create_host(c"127.0.0.1".as_ptr(), port.as_ptr()));
+        let at = at.expect("an address makes an endpoint");
+        let door = Retained::from_raw(nw_proxy_config_create_socksv5(&*at)).expect("an endpoint makes a proxy");
+        nw_proxy_config_set_username_and_password(&*door, user.as_ptr(), password.as_ptr());
+        nw_proxy_config_add_match_domain(&*door, c"localhost".as_ptr());
+        let doors: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: &*door];
+        let store: *mut AnyObject = msg_send![class!(WKWebsiteDataStore), defaultDataStore];
+        let () = msg_send![store, setProxyConfigurations: doors];
+    }
+}
+
+/// Lets every page in at the door, before any loads, and again each time the door moves. Runs on the main thread.
+pub fn follow_door(app: &AppHandle, mut entrance: watch::Receiver<Entrance>) {
+    enter_by(&entrance.borrow_and_update());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while entrance.changed().await.is_ok() {
+            let moved = entrance.borrow_and_update().clone();
+            if let Err(error) = app.run_on_main_thread(move || enter_by(&moved)) {
+                eprintln!("octopus app: follow the door: {error}");
+            }
+        }
+    });
 }
 
 const OBSERVED: [&str; 5] = ["URL", "loading", "canGoBack", "canGoForward", "title"];
@@ -440,13 +488,12 @@ mod mac {
 }
 
 #[cfg(target_os = "ios")]
-pub use phone::{Asked, Embedder, Page, answer};
+pub use phone::{Embedder, Page};
 
 #[cfg(target_os = "ios")]
 mod phone {
-    use std::cell::{Cell, OnceCell, RefCell};
+    use std::cell::{OnceCell, RefCell};
     use std::collections::HashMap;
-    use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
@@ -456,9 +503,9 @@ mod phone {
     use objc2::{ClassType, class, msg_send, sel};
     use objc2_core_foundation::{CGPoint, CGRect};
     use objc2_foundation::NSString;
-    use tauri::http::Response;
 
     use super::{Change, View, WATCHERS, Watcher, failed_load, key, observed, tell, text, url_text};
+    use crate::browsing::Heading;
     use crate::webkit::{Drag, PhoneChange, Told};
 
     const CANCEL: isize = 0;
@@ -472,19 +519,10 @@ mod phone {
     const CANCELLED: isize = 4;
     const FAILED: isize = 5;
 
-    /// A request a page makes for a file of `served_files`, answered through `answer`.
-    pub struct Asked {
-        pub id: u64,
-        pub url: String,
-        pub method: String,
-        pub range: Option<String>,
-    }
-
     /// What the app that embeds a page decides for it.
     pub struct Embedder {
-        /// Whether the page may navigate to a URL, asked before each navigation of its main frame goes on.
-        pub allows: Box<dyn Fn(&str) -> bool>,
-        pub serve: Box<dyn Fn(Asked)>,
+        /// What becomes of each navigation of the page's main frame to a URL, asked before it goes on.
+        pub heads: Box<dyn Fn(&str) -> Heading>,
         /// The folder a download lands in, under a name no other file there has.
         pub folder: PathBuf,
         /// The folder's name as the user finds it.
@@ -503,13 +541,9 @@ mod phone {
     thread_local! {
         /// Each page's embedder, by the address of its `WKWebView`.
         static EMBEDDERS: RefCell<HashMap<usize, Rc<Embedder>>> = RefCell::new(HashMap::new());
-        /// The scheme tasks WebKit waits on, by the id their request was asked under.
-        static TASKS: RefCell<HashMap<u64, Retained<AnyObject>>> = RefCell::new(HashMap::new());
-        static NEXT_TASK: Cell<u64> = const { Cell::new(0) };
         /// Each download under way, by the address of its `WKDownload`.
         static IN_FLIGHT: RefCell<HashMap<usize, Downloading>> = RefCell::new(HashMap::new());
-        /// The one object that is every page's navigation delegate, UI delegate, download delegate, scheme handler
-        /// and edge drag target.
+        /// The one object that is every page's navigation delegate, UI delegate, download delegate and edge drag target.
         static DELEGATE: OnceCell<Retained<AnyObject>> = const { OnceCell::new() };
     }
 
@@ -535,13 +569,16 @@ mod phone {
             )
         };
         // A download leaves the page where it is, so it goes on whatever its scheme, as a `blob:` export does.
-        let policy = match (download, main, url, embedder(view)) {
-            (true, ..) => DOWNLOAD,
-            (false, false, ..) => ALLOW,
-            (false, true, Some(url), Some(embedder)) if (embedder.allows)(&url) => ALLOW,
-            _ => CANCEL,
+        let heading = match (download, main, url, embedder(view)) {
+            (true, ..) => return decided.call((DOWNLOAD,)),
+            (false, false, ..) => Heading::Goes,
+            (false, true, Some(url), Some(embedder)) => (embedder.heads)(&url),
+            _ => Heading::Stays,
         };
-        decided.call((policy,));
+        decided.call((if matches!(heading, Heading::Goes) { ALLOW } else { CANCEL },));
+        if let (Heading::Instead(page), Some(view)) = (heading, unsafe { view.as_ref() }) {
+            load(view, page.as_str());
+        }
     }
 
     /// A response WebKit cannot show, or one its server sends as an attachment, downloads.
@@ -702,60 +739,6 @@ mod phone {
         tell(view, Told::Device(PhoneChange::Ended));
     }
 
-    unsafe extern "C-unwind" fn start_task(_: &AnyObject, _: Sel, view: *mut AnyObject, task: *mut AnyObject) {
-        // SAFETY: WebKit passes the live task of a request for the embedder's scheme.
-        let Some(task) = (unsafe { Retained::retain(task) }) else { return };
-        let (url, method, range) = unsafe {
-            let request: *mut AnyObject = msg_send![&*task, request];
-            let range = NSString::from_str("Range");
-            (
-                url_text(msg_send![request, URL]).unwrap_or_default(),
-                text(msg_send![request, HTTPMethod]).unwrap_or_default(),
-                text(msg_send![request, valueForHTTPHeaderField: &*range]),
-            )
-        };
-        let Some(embedder) = embedder(view) else { return };
-        let id = NEXT_TASK.replace(NEXT_TASK.get() + 1);
-        TASKS.with_borrow_mut(|tasks| tasks.insert(id, task));
-        (embedder.serve)(Asked { id, url, method, range });
-    }
-
-    /// WebKit raises an exception on an answer to a task it stopped, so a stopped task is forgotten.
-    unsafe extern "C-unwind" fn stop_task(_: &AnyObject, _: Sel, _: *mut AnyObject, task: *mut AnyObject) {
-        TASKS.with_borrow_mut(|tasks| tasks.retain(|_, waiting| !std::ptr::eq(Retained::as_ptr(waiting), task)));
-    }
-
-    /// Answers the request asked under `id`, unless WebKit stopped waiting for it. Runs on the main thread.
-    pub fn answer(id: u64, reply: Response<Vec<u8>>) {
-        let Some(task) = TASKS.with_borrow_mut(|tasks| tasks.remove(&id)) else { return };
-        // SAFETY: the task is live and unanswered, and each call is made as `WKURLSchemeTask` documents.
-        unsafe {
-            let fields: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
-            for (name, value) in reply.headers() {
-                let (name, value) = (NSString::from_str(name.as_str()), value.to_str().map(NSString::from_str));
-                if let Ok(value) = value {
-                    let () = msg_send![&*fields, setObject: &*value, forKey: &*name];
-                }
-            }
-            let request: *mut AnyObject = msg_send![&*task, request];
-            let url: *mut AnyObject = msg_send![request, URL];
-            let response: Allocated<AnyObject> = msg_send![class!(NSHTTPURLResponse), alloc];
-            let response: Retained<AnyObject> = msg_send![
-                response,
-                initWithURL: url,
-                statusCode: isize::from(i16::try_from(reply.status().as_u16()).expect("an HTTP status fits an i16")),
-                HTTPVersion: &*NSString::from_str("HTTP/1.1"),
-                headerFields: &*fields
-            ];
-            let body = reply.body();
-            let data: Retained<AnyObject> =
-                msg_send![class!(NSData), dataWithBytes: body.as_ptr().cast::<c_void>(), length: body.len()];
-            let () = msg_send![&*task, didReceiveResponse: &*response];
-            let () = msg_send![&*task, didReceiveData: &*data];
-            let () = msg_send![&*task, didFinish];
-        }
-    }
-
     /// The edge drag is the screen's while the page's history has nowhere to go back to, and WebKit's own otherwise.
     unsafe extern "C-unwind" fn edge_drag_begins(_: &AnyObject, _: Sel, recognizer: *mut AnyObject) -> Bool {
         // SAFETY: the recognizer `Page::new` added to a WKWebView.
@@ -837,10 +820,6 @@ mod phone {
                             sel!(webViewWebContentProcessDidTerminate:),
                             process_ended as unsafe extern "C-unwind" fn(_, _, _),
                         );
-                        let task = start_task as unsafe extern "C-unwind" fn(_, _, _, _);
-                        class.add_method(sel!(webView:startURLSchemeTask:), task);
-                        let task = stop_task as unsafe extern "C-unwind" fn(_, _, _, _);
-                        class.add_method(sel!(webView:stopURLSchemeTask:), task);
                         class.add_method(
                             sel!(gestureRecognizerShouldBegin:),
                             edge_drag_begins as unsafe extern "C-unwind" fn(_, _, _) -> _,
@@ -877,6 +856,16 @@ mod phone {
         })
     }
 
+    fn load(view: &AnyObject, url: &str) {
+        // SAFETY: WKWebView's own load of a request for a URL; a string that is no URL makes none.
+        unsafe {
+            let url: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*NSString::from_str(url)];
+            let Some(url) = url.as_ref() else { return };
+            let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: url];
+            let _: *mut AnyObject = msg_send![view, loadRequest: request];
+        }
+    }
+
     /// A page drawn in a `WKWebView` octopus makes, which has no access to the app. Lives on the main thread.
     pub struct Page(Retained<AnyObject>);
 
@@ -887,8 +876,6 @@ mod phone {
             // SAFETY: each call is made as WebKit and UIKit document, on the main thread, with live objects.
             let view: Retained<AnyObject> = unsafe {
                 let configuration: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
-                let scheme = NSString::from_str(crate::served_files::SCHEME);
-                let () = msg_send![&*configuration, setURLSchemeHandler: &*delegate, forURLScheme: &*scheme];
                 let () = msg_send![&*configuration, setAllowsInlineMediaPlayback: true];
                 let view: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
                 let view: Retained<AnyObject> =
@@ -919,13 +906,7 @@ mod phone {
         }
 
         pub fn load(&self, url: &str) {
-            // SAFETY: WKWebView's own load of a request for a URL; a string that is no URL makes none.
-            unsafe {
-                let url: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*NSString::from_str(url)];
-                let Some(url) = url.as_ref() else { return };
-                let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: url];
-                let _: *mut AnyObject = msg_send![&*self.0, loadRequest: request];
-            }
+            load(&self.0, url);
         }
     }
 

@@ -66,11 +66,10 @@ pub fn run() {
                 microphone_access: Box::new(move || device::microphone(&asking)),
             };
             app.manage(phone);
-            app.manage(BrowserPages::new(handle.clone()));
+            app.manage(BrowserPages::new(handle.clone())?);
             octopus_shell::start(handle, client, None);
             let window = app.config().app.windows.first().context("tauri.conf.json declares the window")?;
             WebviewWindowBuilder::from_config(handle, window)?.build()?;
-            #[cfg(target_os = "android")]
             browser::set_up(app)?;
             #[cfg(target_os = "ios")]
             crate::webview::set_up(app)?;
@@ -91,7 +90,12 @@ async fn phone_redial(hub: tauri::State<'_, Arc<Hub>>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn phone_resume(hub: tauri::State<'_, Arc<Hub>>, servers: Vec<String>) -> Result<(), String> {
+async fn phone_resume(
+    hub: tauri::State<'_, Arc<Hub>>,
+    pages: tauri::State<'_, BrowserPages>,
+    servers: Vec<String>,
+) -> Result<(), String> {
+    pages.resume().await;
     hub.resume(&servers).await;
     Ok(())
 }

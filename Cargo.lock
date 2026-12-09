@@ -4249,6 +4249,7 @@ name = "octopus-cli"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "crossterm",
  "dirs",
@@ -4275,16 +4276,22 @@ name = "octopus-client"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "bytes",
  "dirs",
  "gethostname",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "nix 0.31.3",
  "octopus-proto",
+ "percent-encoding",
  "qrcode",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "url",
 ]
 
 [[package]]
@@ -4349,6 +4356,7 @@ dependencies = [
  "fastrand",
  "hex",
  "iroh",
+ "noq-proto",
  "ring",
  "serde",
  "serde_json",
@@ -4401,6 +4409,7 @@ dependencies = [
  "tauri-plugin",
  "tokio",
  "ts-rs",
+ "url",
  "webkit2gtk",
 ]
 

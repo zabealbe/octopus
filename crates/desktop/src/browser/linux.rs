@@ -2,9 +2,11 @@
 
 use std::rc::Rc;
 
+use octopus_client::door::Entrance;
 use tauri::Webview;
 use webkit2gtk::{
-    Error, FindControllerExt, FindOptions, HitTestResultExt, NetworkError, PluginError, PolicyError, WebViewExt,
+    Error, FindControllerExt, FindOptions, HitTestResultExt, NetworkError, NetworkProxyMode, NetworkProxySettings,
+    PluginError, PolicyError, WebContextExt, WebViewExt, WebsiteDataManagerExt,
 };
 
 use octopus_shell::webkit::{Change, DesktopChange, Go, Told};
@@ -15,6 +17,19 @@ fn on_purpose(error: &Error) -> bool {
     error.matches(NetworkError::Cancelled)
         || error.matches(PolicyError::FrameLoadInterruptedByPolicyChange)
         || error.matches(PluginError::WillHandleLoad)
+}
+
+/// Lets the page in at the door. WebKitGTK picks a proxy by a URL's scheme alone, so the door takes the page's every
+/// request and carries one for a host beyond this machine there.
+pub fn enter_by(webview: &Webview, entrance: Entrance) -> tauri::Result<()> {
+    let Entrance { port, user, password } = entrance;
+    webview.with_webview(move |platform| {
+        let door = format!("socks5://{user}:{password}@127.0.0.1:{port}");
+        if let Some(data) = platform.inner().context().and_then(|context| context.website_data_manager()) {
+            let mut settings = NetworkProxySettings::new(Some(&door), &[]);
+            data.set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+        }
+    })
 }
 
 pub fn watch(webview: &Webview, watcher: impl Fn(Told<DesktopChange>) + Send + 'static) -> tauri::Result<()> {

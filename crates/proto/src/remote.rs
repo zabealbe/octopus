@@ -12,11 +12,12 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub use iroh::endpoint::Connection;
 use iroh::endpoint::{BindOpts, QuicTransportConfig, VarInt, presets};
+pub use iroh::endpoint::{Connection, SendStream};
 pub use iroh::{Endpoint, RelayUrl};
 use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, SecretKey, Signature};
 
+use crate::congestion::ShortQueueConfig;
 use crate::device::{DeviceKey, PublicKey};
 
 const ALPN: &[u8] = b"octopus/1";
@@ -32,6 +33,8 @@ const PROOF_STREAMS: VarInt = VarInt::from_u32(1);
 const SERVER_OPENED_STREAMS: VarInt = VarInt::from_u32(0);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// Below the priority 0 every stream opens at.
+const BULK_PRIORITY: i32 = -1;
 const PROOF_LABEL: &[u8] = b"octopus device proof";
 const PROOF_BYTES: usize = 32 + Signature::LENGTH;
 /// A client sends its proof right after the handshake.
@@ -78,6 +81,12 @@ fn transport() -> iroh::endpoint::QuicTransportConfigBuilder {
     QuicTransportConfig::builder()
         .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("the idle timeout fits a varint")))
         .keep_alive_interval(KEEP_ALIVE)
+        .congestion_controller_factory(Arc::new(ShortQueueConfig::default()))
+}
+
+/// Sends `stream`'s bytes only while no other stream of its connection has any to send.
+pub fn send_last(stream: &SendStream) {
+    let _finished = stream.set_priority(BULK_PRIORITY);
 }
 
 /// A server's endpoint proving `key`, homed on `relay`, taking direct paths on UDP `udp`, and on IPv6 too when

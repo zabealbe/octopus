@@ -39,6 +39,7 @@ objc2-service-management = { version = "0.3.2", default-features = false, featur
 tempfile.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 futures = "0.3.34"
 iroh.workspace = true
 iroh-relay.workspace = true

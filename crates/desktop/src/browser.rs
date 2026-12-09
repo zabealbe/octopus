@@ -9,14 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use octopus_proto::types::BrowserId;
-use octopus_shell::browsing::{BrowserPages, OnScreen, panel_key};
-use octopus_shell::served_files::ServedFiles;
+use octopus_shell::browsing::{BrowserPages, Heading, OnScreen, panel_key};
 use octopus_shell::task_lists::TaskRef;
 use octopus_shell::ui::Bounds;
 use octopus_shell::webkit::{Change, DesktopChange, Go, Told};
 use octopus_shell::{emit, lock};
 use serde::Serialize;
-use tauri::async_runtime::block_on;
 use tauri::webview::{DownloadEvent, NewWindowResponse, WebviewBuilder};
 use tauri::{AppHandle, Manager, Url, Webview, WebviewUrl};
 use ts_rs::TS;
@@ -70,7 +68,7 @@ impl Browsers {
     /// Loads `url` into the panel's webview, created hidden and blank on its first page so that it is watched before
     /// it loads; `show_page` puts it on screen.
     pub async fn load(&self, at: &TaskRef, panel: &BrowserId, url: &str) -> Result<(), String> {
-        let (key, loaded) = self.app.state::<BrowserPages>().load(at, panel, url).await?;
+        let (key, loaded) = self.app.state::<BrowserPages>().load(at, panel, url)?;
         let mut rendered = lock(&self.rendered);
         let webview = match rendered.entry(key) {
             Entry::Occupied(existing) => existing.into_mut(),
@@ -79,7 +77,15 @@ impl Browsers {
                 first.insert(webview)
             }
         };
+        #[cfg(target_os = "linux")]
+        native::enter_by(webview, self.app.state::<BrowserPages>().entrance().borrow().clone()).map_err(failed)?;
         webview.navigate(loaded).map_err(failed)
+    }
+
+    fn navigate(&self, key: &str, page: Url) {
+        if let Some(Err(error)) = lock(&self.rendered).get(key).map(|webview| webview.navigate(page)) {
+            eprintln!("octopus app: {key}: {error}");
+        }
     }
 
     fn create(&self, key: &str) -> Result<Webview, String> {
@@ -90,10 +96,18 @@ impl Browsers {
         let (finishing, finished) = (self.app.clone(), key.to_string());
         let downloading = Mutex::new(HashMap::<Url, PathBuf>::new());
         let builder = WebviewBuilder::new(label, blank)
-            .on_navigation(move |url| block_on(navigating.state::<BrowserPages>().heading(&navigated, url)))
+            .on_navigation(move |url| match navigating.state::<BrowserPages>().heading(&navigated, url) {
+                Heading::Goes => true,
+                Heading::Stays => false,
+                Heading::Instead(page) => {
+                    let (app, key) = (navigating.clone(), navigated.clone());
+                    tauri::async_runtime::spawn(async move { app.state::<Browsers>().navigate(&key, page) });
+                    false
+                }
+            })
             .on_new_window(move |url, _| {
                 let opened = Change::Opened { url: url.to_string(), select: true };
-                block_on(windowing.state::<BrowserPages>().changed(&windowed, opened));
+                windowing.state::<BrowserPages>().changed(&windowed, opened);
                 NewWindowResponse::Deny
             })
             .on_download(move |_, event| {
@@ -104,7 +118,7 @@ impl Browsers {
                     DownloadEvent::Finished { url, path, success } => {
                         let path = path.or_else(|| lock(&downloading).remove(&url)).unwrap_or_default();
                         let ended = downloaded(&path, success);
-                        block_on(finishing.state::<BrowserPages>().changed(&finished, ended));
+                        finishing.state::<BrowserPages>().changed(&finished, ended);
                     }
                     _ => {}
                 }
@@ -114,12 +128,11 @@ impl Browsers {
         let (app, key, layers) = (self.app.clone(), key.to_string(), Arc::clone(&self.layers));
         native::watch(&webview, move |told| match told {
             Told::Device(DesktopChange::Hovered { link }) => {
-                let link = link.as_deref().and_then(|link| Url::parse(link).ok());
-                let link = link.map(|link| app.state::<Arc<ServedFiles>>().page_of(&link));
+                let link = link.and_then(|link| app.state::<BrowserPages>().page_of(&link));
                 let hovered = link.zip(layers.page_bounds()).map(|(link, page)| Hovered { link: link.into(), page });
                 emit(&app, HOVERED_EVENT, hovered);
             }
-            Told::Page(change) => block_on(app.state::<BrowserPages>().changed(&key, change)),
+            Told::Page(change) => app.state::<BrowserPages>().changed(&key, change),
         })
         .map_err(failed)?;
         Ok(webview)
@@ -142,10 +155,10 @@ impl Browsers {
         self.with(at, panel, |webview| native::find(webview, text, backwards))
     }
 
-    /// Closes the panel's webview on this client, and every tunnel only it held.
-    pub async fn forget(&self, at: &TaskRef, panel: &BrowserId) -> Result<(), String> {
+    /// Closes the panel's webview on this client.
+    pub fn forget(&self, at: &TaskRef, panel: &BrowserId) -> Result<(), String> {
         let key = panel_key(at, panel);
-        self.app.state::<BrowserPages>().forget(&key).await;
+        self.app.state::<BrowserPages>().forget(&key);
         let webview = lock(&self.rendered).remove(&key).ok_or_else(|| format!("no browser panel {key}"))?;
         native::unwatch(&webview).map_err(failed)?;
         self.layers.close_page(&webview).map_err(failed)

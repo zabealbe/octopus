@@ -16,11 +16,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
-import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
@@ -34,6 +34,8 @@ import androidx.core.content.ContextCompat
 import androidx.webkit.Navigation
 import androidx.webkit.NavigationListener
 import androidx.webkit.Page
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -109,16 +111,14 @@ class Forget {
 class Headed {
     var id = 0L
     var allowed = false
+    var instead: String? = null
 }
 
 @InvokeArg
-class Answer {
-    var id = 0L
-    var status = 0
-    lateinit var reason: String
-    lateinit var kind: String
-    lateinit var headers: Map<String, String>
-    lateinit var body: String
+class Enter {
+    var port = 0
+    lateinit var user: String
+    lateinit var password: String
 }
 
 /** Draws each browser panel's page in a `WebView` of its own beside the app's webview, with no bridge to the app. */
@@ -184,8 +184,11 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
     private val arriving = HashMap<WebView, Reading>()
 
     /** What each question put to the app waits for, by the id it was asked under. */
-    private val waits = ConcurrentHashMap<Long, ArrayBlockingQueue<Any>>()
+    private val waits = ConcurrentHashMap<Long, ArrayBlockingQueue<Headed>>()
     private val asked = AtomicLong()
+
+    /** How the pages get in at the app's door. */
+    @Volatile private var entrance: Enter? = null
 
     override fun load(webView: WebView) {
         super.load(webView)
@@ -282,15 +285,20 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun headed(invoke: Invoke) {
         val headed = invoke.parseArgs(Headed::class.java)
-        waits[headed.id]?.offer(headed.allowed)
+        waits[headed.id]?.offer(headed)
         invoke.resolve()
     }
 
+    /**
+     * Sends every page's every request to the door, the ones for this phone's own loopback too, which it refuses. So
+     * the only server at 127.0.0.1 that can ask a page for a password is the door.
+     */
     @Command
-    fun answer(invoke: Invoke) {
-        val answer = invoke.parseArgs(Answer::class.java)
-        waits[answer.id]?.offer(answer)
-        invoke.resolve()
+    fun enter(invoke: Invoke) {
+        val enter = invoke.parseArgs(Enter::class.java)
+        entrance = enter
+        val door = ProxyConfig.Builder().addProxyRule("http://$DOOR:${enter.port}").removeImplicitRules().build()
+        ProxyController.getInstance().setProxyOverride(door, Runnable::run) { invoke.resolve() }
     }
 
     private fun onPage(invoke: Invoke, key: String, act: (Shown) -> Unit) {
@@ -333,11 +341,11 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
     /**
      * The system's download manager saves a web download, with the page's cookies, to Downloads, or on Android 9 and
      * earlier, which let an app write there only with a permission it asks for, to the app's own Downloads folder. A
-     * `blob:` or `data:` download, or a file page's, which it cannot fetch, the page reads itself.
+     * `blob:` or `data:` download, or one through the door, which it cannot fetch, the page reads itself.
      */
     private fun download(page: Shown, url: String, agent: String, disposition: String?, kind: String?) {
         val uri = Uri.parse(url)
-        // A file page's file keeps its own name, which the engine would give the extension of the type it is served as.
+        // A server's file keeps its own name, which the engine would give the extension of the type it is served as.
         val name = uri.lastPathSegment?.takeIf { served(uri) } ?: URLUtil.guessFileName(url, disposition, kind)
         if (uri.scheme !in setOf("http", "https") || served(uri)) return readInPage(page, url, Reading(page.key, name, kind))
         val started = runCatching {
@@ -449,8 +457,8 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun ownDownloads() = checkNotNull(activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
 
-    /** Whether a URL is a file page's, which the app serves and nothing outside the page reaches. */
-    private fun served(uri: Uri) = uri.host?.let { it.startsWith(FILES) && it.endsWith(LOCAL) } == true
+    /** Whether a URL is a server's page, which only the app's own pages reach. */
+    private fun served(uri: Uri) = uri.host?.endsWith(LOCAL) == true
 
     /** Where a download lands, as the user finds it: Downloads, or on Android 9 and earlier the app's own folder. */
     private val folderLabel by lazy {
@@ -482,9 +490,9 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
     )
 
     /** Asks the app, and waits off the main thread for what it answers; null once it has taken too long. */
-    private fun ask(told: String, fill: JSObject.() -> Unit): Any? {
+    private fun ask(told: String, fill: JSObject.() -> Unit): Headed? {
         val id = asked.incrementAndGet()
-        val answer = ArrayBlockingQueue<Any>(1)
+        val answer = ArrayBlockingQueue<Headed>(1)
         waits[id] = answer
         tell(told) {
             put("id", id)
@@ -527,16 +535,19 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun client(page: Shown) = object : WebViewClient() {
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            if (request.url.host == null) return null
-            if (served(request.url)) return file(request)
-            if (!request.isForMainFrame) return null
-            val allowed = ask("heading") {
+            if (request.url.host == null || !request.isForMainFrame) return null
+            val headed = ask("heading") {
                 put("key", page.key)
                 put("url", request.url.toString())
             }
-            if (allowed == true) return null
-            stop(view)
-            return refusal()
+            if (headed?.allowed == true) return null
+            stop(view, headed?.instead)
+            return WebResourceResponse("text/plain", "utf-8", 502, "Bad Gateway", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+        }
+
+        override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String, realm: String) {
+            val door = entrance.takeIf { host == DOOR }
+            if (door == null) handler.cancel() else handler.proceed(door.user, door.password)
         }
 
         /** Android ended the page's renderer to reclaim its memory, and a view without one can only go. */
@@ -546,35 +557,19 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** Ends the navigation the app refused before its answer could commit as a page; waits off the main thread. */
-    private fun stop(view: WebView) {
+    /**
+     * Ends the navigation the app refused before its answer could commit as a page, and loads `instead` in its place;
+     * waits off the main thread.
+     */
+    private fun stop(view: WebView, instead: String?) {
         val stopped = CountDownLatch(1)
         activity.runOnUiThread {
             view.stopLoading()
+            instead?.let(view::loadUrl)
             stopped.countDown()
         }
         stopped.await(ASK_SECONDS, TimeUnit.SECONDS)
     }
-
-    private fun file(request: WebResourceRequest): WebResourceResponse {
-        val answer = ask("asked") {
-            put("url", request.url.toString())
-            put("method", request.method)
-            put("range", request.requestHeaders["Range"])
-        } as? Answer ?: return refusal()
-        val charset = if (answer.kind.contains("charset=utf-8")) "utf-8" else null
-        return WebResourceResponse(
-            answer.kind.substringBefore(';').trim(),
-            charset,
-            answer.status,
-            answer.reason,
-            answer.headers,
-            ByteArrayInputStream(Base64.decode(answer.body, Base64.DEFAULT)),
-        )
-    }
-
-    private fun refusal() =
-        WebResourceResponse("text/plain", "utf-8", 502, "Bad Gateway", emptyMap(), ByteArrayInputStream(ByteArray(0)))
 
     private fun chrome(page: Shown) = object : WebChromeClient() {
         /** A page with no title reports its address as one, which is none, and the engine's error page its own. */
@@ -607,7 +602,9 @@ class BrowserPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private companion object {
-        const val FILES = "octopus-file-"
+        const val DOOR = "127.0.0.1"
+
+        /** The hosts only the door leads to. */
         const val LOCAL = ".localhost"
         const val UNDER = -1f
         const val ASK_SECONDS = 30L

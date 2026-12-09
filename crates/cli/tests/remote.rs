@@ -4,12 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use common::{
     Running, SERVER, agent, connect, create, echo_agent, eventually, focus, holder_name, identity, read_until,
     relayed_server, send, set_harness, task, workspace,
 };
+use octopus_client::door::{Behind, Door, Entrance};
 use octopus_client::servers::{self, Address, Servers};
-use octopus_client::tunnel::Tunnel;
 use octopus_client::{CallError, Connection, DataStream, Identity};
 use octopus_proto::account::{Change, Link};
 use octopus_proto::device::DeviceKey;
@@ -294,22 +296,79 @@ async fn a_browser_panel_is_task_state_and_its_localhost_page_tunnels_to_the_ser
         socket.read_to_end(&mut request).await.expect("read the request");
         socket.write_all(&[b"echo:".as_slice(), &request].concat()).await.expect("reply");
     });
-    let client_side = TcpListener::bind("127.0.0.1:0").await.expect("bind the client side");
-    let browser_port = client_side.local_addr().expect("its port");
-    let _tunnel = Tunnel::new(
-        port,
-        vec![client_side],
-        Arc::new(move || {
-            let laptop = Arc::clone(&laptop);
-            Box::pin(async move { Ok(laptop) })
-        }),
-    );
-    let mut browser = TcpStream::connect(browser_port).await.expect("connect through the tunnel");
-    browser.write_all(b"GET / HTTP/1.1").await.expect("send");
-    browser.shutdown().await.expect("end the request");
-    let mut reply = Vec::new();
-    browser.read_to_end(&mut reply).await.expect("read the reply");
-    assert_eq!(reply, b"echo:GET / HTTP/1.1");
+    let root = site.display().to_string();
+    let door = Door::open(Arc::new(move |host, port| {
+        let (laptop, root) = (Arc::clone(&laptop), root.clone());
+        Box::pin(async move {
+            match host.as_str() {
+                "server.localhost" => Ok(Behind::Port(laptop, port)),
+                "files.localhost" => Ok(Behind::Files(laptop, root)),
+                _ => Err(format!("nothing at {host}")),
+            }
+        })
+    }))
+    .await
+    .expect("open the door");
+    let first = door.entrance().borrow().clone();
+    door.knock().await;
+    assert!(*door.entrance().borrow() == first, "a door still open stays where it is");
+
+    let reply = by_socks(&first, &first.password, "server.localhost", port, "GET / HTTP/1.1").await;
+    assert_eq!(reply.as_deref(), Some("echo:GET / HTTP/1.1"));
+    assert_eq!(by_socks(&first, "guessed", "server.localhost", port, "").await, None, "a wrong password");
+    assert_eq!(by_socks(&first, &first.password, "server.localhost", port, "").await, None, "a port no one serves");
+    let why = door.why_unreached("server.localhost", port).expect("why the port is not reached");
+    assert!(why.contains(&port.to_string()), "{why}");
+
+    let credentials = STANDARD.encode(format!("{}:{}", first.user, first.password));
+    let file = |more: &str| {
+        format!(
+            "GET http://files.localhost/css/style.css HTTP/1.1\r\nhost: files.localhost\r\nconnection: close\r\n{more}\r\n"
+        )
+    };
+    let refused = visit(&first, file("").as_bytes()).await;
+    assert!(refused.starts_with("HTTP/1.1 407 ") && !refused.contains("h1{}"), "{refused}");
+    let range = file(&format!("proxy-authorization: Basic {credentials}\r\nrange: bytes=1-2\r\n"));
+    let ranged = visit(&first, range.as_bytes()).await;
+    assert!(ranged.starts_with("HTTP/1.1 206 ") && ranged.contains("content-range: bytes 1-2/4"), "{ranged}");
+    assert!(ranged.ends_with("\r\n\r\n1{"), "{ranged}");
+}
+
+/// What the door sends back for `bytes` until it hangs up.
+async fn visit(door: &Entrance, bytes: &[u8]) -> String {
+    let mut visitor = TcpStream::connect(("127.0.0.1", door.port)).await.expect("reach the door");
+    visitor.write_all(bytes).await.expect("send");
+    let mut reply = String::new();
+    visitor.read_to_string(&mut reply).await.expect("read the reply");
+    reply
+}
+
+/// What `host:port` sends back for `request` through the door's SOCKS5, `None` once the door refuses.
+async fn by_socks(door: &Entrance, password: &str, host: &str, port: u16, request: &str) -> Option<String> {
+    let counted = |text: &str| [&[u8::try_from(text.len()).expect("a short text")], text.as_bytes()].concat();
+    let mut visitor = TcpStream::connect(("127.0.0.1", door.port)).await.expect("reach the door");
+    visitor.write_all(&[5, 1, 2]).await.expect("offer a password");
+    let mut method = [0; 2];
+    visitor.read_exact(&mut method).await.expect("the method");
+    assert_eq!(method, [5, 2]);
+    visitor.write_all(&[vec![1], counted(door.user), counted(password)].concat()).await.expect("send the password");
+    let mut known = [0; 2];
+    visitor.read_exact(&mut known).await.expect("the verdict");
+    if known != [1, 0] {
+        return None;
+    }
+    let address = [vec![5, 1, 0, 3], counted(host), port.to_be_bytes().to_vec()].concat();
+    visitor.write_all(&address).await.expect("send the address");
+    let mut reached = [0; 10];
+    visitor.read_exact(&mut reached).await.expect("whether it is reached");
+    if reached[1] != 0 {
+        return None;
+    }
+    visitor.write_all(request.as_bytes()).await.expect("send the request");
+    visitor.shutdown().await.expect("end the request");
+    let mut reply = String::new();
+    visitor.read_to_string(&mut reply).await.expect("read the reply");
+    Some(reply)
 }
 
 #[tokio::test(flavor = "multi_thread")]

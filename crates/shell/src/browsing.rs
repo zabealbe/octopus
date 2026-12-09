@@ -1,21 +1,22 @@
 //! What every client does with the pages its browser panels show, whichever engine draws them. Each kept page
-//! reports each page it shows and each title it takes to its server, in the order its engine told them. A page on a
-//! loopback host reaches that port on its server's machine through a tunnel from the same port of this client,
-//! held while a kept page is on that port; a page on another port lets its tunnel go once it loads.
+//! reports each page it shows and each title it takes to its server, in the order its engine told them. Its engine
+//! loads a file page, and a page on the loopback of a server on another machine, from a host of `page_hosts` through
+//! this client's `Door`, and every client names the page by its own URL.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use octopus_client::tunnel::Tunnel;
+use octopus_client::door::{Behind, Door, Entrance, Lead};
 use octopus_proto::ops::BrowserReport;
 use octopus_proto::types::{BrowserId, web_page};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, Url, Wry};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use ts_rs::TS;
 
 use crate::hub::Hub;
-use crate::served_files::ServedFiles;
+use crate::page_hosts::{Host, PageHosts, Pages, is_loopback};
 use crate::task_lists::TaskRef;
 use crate::ui::Bounds;
 use crate::webkit::Change;
@@ -95,22 +96,49 @@ struct Kept {
     title: String,
 }
 
-struct HeldTunnel {
-    server: String,
-    panels: BTreeSet<String>,
-    _tunnel: Tunnel,
+/// What becomes of a navigation a page's main frame heads out on.
+pub enum Heading {
+    Goes,
+    /// The same page loads from this URL in its place.
+    Instead(Url),
+    Stays,
+}
+
+/// Leads a host of `hosts` to its server, and any other where this device would go. A phone's own loopback leads
+/// nowhere: no page is there, and another app's server could pose as the door and ask for its password.
+fn leading<R: Runtime>(app: AppHandle<R>, hosts: Arc<PageHosts>) -> Lead {
+    Arc::new(move |name, port| {
+        let (app, hosts) = (app.clone(), Arc::clone(&hosts));
+        Box::pin(async move {
+            if let Some(Host { server, pages }) = hosts.named(&name) {
+                let hub = Arc::clone(app.state::<Arc<Hub>>().inner());
+                let connection = hub.connected(&server).await?;
+                return Ok(match pages {
+                    Pages::Ports => Behind::Port(connection, port),
+                    Pages::Files(root) => Behind::Files(connection, root),
+                });
+            }
+            let own = name.parse::<IpAddr>().map_or(name == "localhost", |address| address.is_loopback());
+            if PageHosts::is_under_localhost(&name) || (own && cfg!(mobile)) {
+                return Err(format!("no page is at {name}:{port}"));
+            }
+            Ok(Behind::Beyond)
+        })
+    })
 }
 
 pub struct BrowserPages<R: Runtime = Wry> {
     app: AppHandle<R>,
     kept: Mutex<HashMap<String, Kept>>,
-    /// Keyed by port: this client's `localhost:<port>` reaches one server at a time.
-    tunnels: tokio::sync::Mutex<HashMap<u16, HeldTunnel>>,
+    hosts: Arc<PageHosts>,
+    door: Door,
     reports: mpsc::UnboundedSender<(TaskRef, BrowserReport)>,
 }
 
 impl<R: Runtime> BrowserPages<R> {
-    pub fn new(app: AppHandle<R>) -> Self {
+    pub fn new(app: AppHandle<R>) -> std::io::Result<Self> {
+        let hosts = Arc::new(PageHosts::default());
+        let door = tauri::async_runtime::block_on(Door::open(leading(app.clone(), Arc::clone(&hosts))))?;
         let (reports, mut told) = mpsc::unbounded_channel::<(TaskRef, BrowserReport)>();
         let reporting = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -121,28 +149,36 @@ impl<R: Runtime> BrowserPages<R> {
                 }
             }
         });
-        Self { app, kept: Mutex::default(), tunnels: tokio::sync::Mutex::default(), reports }
+        Ok(Self { app, kept: Mutex::default(), hosts, door, reports })
     }
 
     fn hub(&self) -> Arc<Hub> {
         Arc::clone(self.app.state::<Arc<Hub>>().inner())
     }
 
-    /// The page a URL the engine loaded stands for: a file page's `file://` URL for a URL it loads files through.
-    fn page_of(&self, loaded: &str) -> Option<Url> {
-        Url::parse(loaded).ok().map(|loaded| self.app.state::<Arc<ServedFiles>>().page_of(&loaded))
+    /// How this client's webviews get in at the door, now and each time it moves.
+    pub fn entrance(&self) -> watch::Receiver<Entrance> {
+        self.door.entrance()
+    }
+
+    /// For a client the OS lets run again after freezing it, which may have closed the door.
+    pub async fn resume(&self) {
+        self.door.knock().await;
+    }
+
+    /// The page a URL the engine loaded stands for, as every client names it.
+    pub fn page_of(&self, loaded: &str) -> Option<Url> {
+        Url::parse(loaded).ok().map(|loaded| self.hosts.page_of(&loaded).0)
     }
 
     pub fn panel_of(&self, key: &str) -> Option<(TaskRef, BrowserId)> {
         lock(&self.kept).get(key).map(|kept| (kept.at.clone(), kept.panel.clone()))
     }
 
-    /// Keeps the panel's page with the tunnel `url` needs held, and gives its key and the URL its engine loads.
-    pub async fn load(&self, at: &TaskRef, panel: &BrowserId, url: &str) -> Result<(String, Url), String> {
+    /// Keeps the panel's page, and gives its key and the URL its engine loads.
+    pub fn load(&self, at: &TaskRef, panel: &BrowserId, url: &str) -> Result<(String, Url), String> {
         let key = panel_key(at, panel);
-        let page = web_page(url)?;
-        self.hold_tunnel(&at.server, &key, &page).await?;
-        let loaded = self.app.state::<Arc<ServedFiles>>().loaded_from(&at.server, &page)?;
+        let loaded = self.loaded_from(&at.server, &web_page(url)?)?;
         lock(&self.kept).entry(key.clone()).or_insert_with(|| Kept {
             at: at.clone(),
             panel: panel.clone(),
@@ -152,59 +188,27 @@ impl<R: Runtime> BrowserPages<R> {
         Ok((key, loaded))
     }
 
-    /// Lets go of the panel's page, and of every tunnel only it held.
-    pub async fn forget(&self, key: &str) {
+    fn loaded_from(&self, server: &str, page: &Url) -> Result<Url, String> {
+        self.hosts.loaded_from(server, self.hub().key_elsewhere(server), page)
+    }
+
+    pub fn forget(&self, key: &str) {
         lock(&self.kept).remove(key);
-        self.release_tunnels(key, None).await;
     }
 
-    /// Whether the panel's page may navigate to `page`, with the tunnel a loopback page needs held first. A page
-    /// whose tunnel fails shows why.
-    pub async fn heading(&self, key: &str, page: &Url) -> bool {
-        let Some((at, _)) = self.panel_of(key) else { return false };
-        match self.hold_tunnel(&at.server, key, page).await {
-            Ok(()) => true,
-            Err(error) => {
-                self.changed(key, Change::Failed { url: page.to_string(), error }).await;
-                false
-            }
+    /// What becomes of the navigation of the panel's page to `page`: one to the loopback of a server on another machine
+    /// loads from that server's host.
+    pub fn heading(&self, key: &str, page: &Url) -> Heading {
+        let Some((at, _)) = self.panel_of(key) else { return Heading::Stays };
+        match self.loaded_from(&at.server, page) {
+            Ok(loaded) if is_loopback(page) && loaded != *page => Heading::Instead(loaded),
+            _ => Heading::Goes,
         }
-    }
-
-    async fn hold_tunnel(&self, server: &str, key: &str, page: &Url) -> Result<(), String> {
-        let hub = self.hub();
-        let Some(port) = hub.tunneled_port(server, page) else { return Ok(()) };
-        let mut tunnels = self.tunnels.lock().await;
-        match tunnels.get_mut(&port) {
-            Some(held) if held.server != server => {
-                Err(format!("this client's port {port} already tunnels to {}", hub.label(&held.server)))
-            }
-            Some(held) => {
-                held.panels.insert(key.to_string());
-                Ok(())
-            }
-            None => {
-                let tunnel = hub.tunnel(server, port).await?;
-                let panels = BTreeSet::from([key.to_string()]);
-                tunnels.insert(port, HeldTunnel { server: server.to_string(), panels, _tunnel: tunnel });
-                Ok(())
-            }
-        }
-    }
-
-    async fn release_tunnels(&self, key: &str, keep: Option<u16>) {
-        let mut tunnels = self.tunnels.lock().await;
-        for (port, held) in tunnels.iter_mut() {
-            if Some(*port) != keep {
-                held.panels.remove(key);
-            }
-        }
-        tunnels.retain(|_, held| !held.panels.is_empty());
     }
 
     /// What the engine tells of the panel's page, in the order it tells it. A download outlives its panel, so its
     /// note goes out once the panel is gone too.
-    pub async fn changed(&self, key: &str, change: Change) {
+    pub fn changed(&self, key: &str, change: Change) {
         let app = &self.app;
         match (change, self.panel_of(key)) {
             (Change::Downloaded { file, folder, success }, _) => {
@@ -212,13 +216,13 @@ impl<R: Runtime> BrowserPages<R> {
             }
             (_, None) => {}
             (Change::Seen { url, loading, back, forward }, Some((at, panel))) => {
-                let page = url.as_deref().and_then(|url| self.page_of(url)).filter(|page| page.scheme() != "about");
+                let loaded = url.and_then(|url| Url::parse(&url).ok()).filter(|url| url.scheme() != "about");
+                let (page, tunnel) = loaded.map(|loaded| self.hosts.page_of(&loaded)).unzip();
+                let tunnel = tunnel.flatten();
                 if let Some(kept) = lock(&self.kept).get_mut(key) {
                     kept.url.clone_from(&page);
                 }
-                let tunnel = page.as_ref().and_then(|page| self.hub().tunneled_port(&at.server, page));
                 if !loading && page.is_some() {
-                    self.release_tunnels(key, tunnel).await;
                     self.report(key);
                 }
                 let url = page.map(String::from).unwrap_or_default();
@@ -231,7 +235,10 @@ impl<R: Runtime> BrowserPages<R> {
                 self.report(key);
             }
             (Change::Failed { url, error }, Some((at, panel))) => {
-                let url = self.page_of(&url).map_or(url, String::from);
+                let loaded = Url::parse(&url).ok();
+                let address = loaded.as_ref().and_then(|loaded| loaded.host_str().zip(loaded.port_or_known_default()));
+                let error = address.and_then(|(host, port)| self.door.why_unreached(host, port)).unwrap_or(error);
+                let url = loaded.map_or(url, |loaded| self.hosts.page_of(&loaded).0.into());
                 emit(app, FAILED_EVENT, Failed { task: at.key(), panel, url, error });
             }
             (Change::Opened { url, select }, Some((at, panel))) => {
@@ -276,7 +283,7 @@ mod tests {
     #[test]
     fn a_download_tells_of_itself_once_its_panel_is_gone_and_a_page_change_does_not() {
         let app = tauri::test::mock_app();
-        let pages = BrowserPages::new(app.handle().clone());
+        let pages = BrowserPages::new(app.handle().clone()).expect("open the door");
         let heard = Arc::new(Mutex::new(Vec::new()));
         for event in [DOWNLOADED_EVENT, FAILED_EVENT] {
             let hearing = Arc::clone(&heard);
@@ -284,9 +291,9 @@ mod tests {
         }
         let gone = "server/tsk_gone/brw_gone";
         let downloaded = Change::Downloaded { file: "a.zip".into(), folder: "Downloads".into(), success: true };
-        tauri::async_runtime::block_on(pages.changed(gone, downloaded));
+        pages.changed(gone, downloaded);
         let failed = Change::Failed { url: "https://a.test/".into(), error: "gone".into() };
-        tauri::async_runtime::block_on(pages.changed(gone, failed));
+        pages.changed(gone, failed);
         assert_eq!(*lock(&heard), [r#"{"file":"a.zip","folder":"Downloads","success":true}"#]);
     }
 }

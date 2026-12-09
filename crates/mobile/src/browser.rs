@@ -1,19 +1,14 @@
 //! The phone's Browser screen draws each browser panel's page with the OS's own browser engine, in a native view of
 //! its own that the screen places over its page area: a `WKWebView` on iOS, an `android.webkit.WebView` on Android.
-//! `octopus_shell::browsing` keeps each page, and a file page loads through `octopus_shell::served_files`.
-
-use std::sync::Arc;
+//! `octopus_shell::browsing` keeps each page.
 
 use octopus_proto::types::BrowserId;
-use octopus_shell::browsing::{BrowserPages, OnScreen, panel_key};
+use octopus_shell::browsing::{BrowserPages, Heading, OnScreen, panel_key};
 use octopus_shell::emit;
-use octopus_shell::hub::Hub;
-use octopus_shell::served_files::{SCHEME, ServedFiles};
 use octopus_shell::task_lists::TaskRef;
 use octopus_shell::ui::Bounds;
 use octopus_shell::webkit::{Change, Drag, Go, PhoneChange, Told};
 use serde::Serialize;
-use tauri::http::{Method, Response, StatusCode};
 use tauri::{AppHandle, Manager, Url};
 
 #[cfg(target_os = "ios")]
@@ -24,13 +19,11 @@ mod engine;
 mod engine;
 
 #[cfg(target_os = "android")]
-pub(crate) use engine::{plugin, set_up};
+pub(crate) use engine::plugin;
+pub(crate) use engine::set_up;
 
 const ENDED_EVENT: &str = "browser_ended";
 const EDGE_EVENT: &str = "browser_edge";
-
-/// The label a page's view asks for files under, which is none of the UI's webviews.
-const PAGE_VIEW: &str = "browser";
 
 /// A browser panel whose page the OS ended, and whose view is gone with it.
 #[derive(Clone, Serialize)]
@@ -55,51 +48,40 @@ struct Placed {
     covered: bool,
 }
 
-/// Whether the page of the panel `key` may navigate to `url`, which only a web page or a file page may.
-async fn heading(app: &AppHandle, key: &str, url: &str) -> bool {
+/// What becomes of the navigation of the page of the panel `key` to `url`, which only a web page may be.
+fn heading(app: &AppHandle, key: &str, url: &str) -> Heading {
     let pages = app.state::<BrowserPages>();
     match Url::parse(url) {
-        Ok(page) if matches!(page.scheme(), "http" | "https" | "about" | SCHEME) => pages.heading(key, &page).await,
+        Ok(page) if matches!(page.scheme(), "http" | "https" | "about") => pages.heading(key, &page),
         _ => {
             let error = "this phone opens only web pages and files".to_string();
-            pages.changed(key, Change::Failed { url: url.to_string(), error }).await;
-            false
+            pages.changed(key, Change::Failed { url: url.to_string(), error });
+            Heading::Stays
         }
     }
 }
 
-async fn changed(app: &AppHandle, key: &str, told: Told<PhoneChange>) {
+fn changed(app: &AppHandle, key: &str, told: Told<PhoneChange>) {
     match told {
-        Told::Page(change) => app.state::<BrowserPages>().changed(key, change).await,
+        Told::Page(change) => app.state::<BrowserPages>().changed(key, change),
         Told::Device(PhoneChange::EdgeDragged { drag, x, velocity }) => {
             emit(app, EDGE_EVENT, EdgeDrag { phase: drag, x, velocity });
         }
         Told::Device(PhoneChange::Ended) => {
             let Some((at, panel)) = app.state::<BrowserPages>().panel_of(key) else { return };
-            if let Err(error) = forget(app, key).await {
-                eprintln!("octopus app: let go of the ended page of {key}: {error}");
-            }
-            emit(app, ENDED_EVENT, Ended { task: at.key(), panel });
+            let (app, key) = (app.clone(), key.to_string());
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = forget(&app, &key).await {
+                    eprintln!("octopus app: let go of the ended page of {key}: {error}");
+                }
+                emit(&app, ENDED_EVENT, Ended { task: at.key(), panel });
+            });
         }
-    }
-}
-
-/// Answers a file page's request for `url`.
-async fn serve(app: &AppHandle, url: &str, method: &str, range: Option<&str>) -> Response<Vec<u8>> {
-    match (Url::parse(url), Method::from_bytes(method.as_bytes())) {
-        (Ok(loaded), Ok(method)) => {
-            let (hub, served) = (app.state::<Arc<Hub>>(), app.state::<Arc<ServedFiles>>());
-            served.answer(&hub, PAGE_VIEW, &loaded, &method, range).await
-        }
-        _ => Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(Vec::new())
-            .expect("a status and a body make a response"),
     }
 }
 
 async fn forget(app: &AppHandle, key: &str) -> Result<(), String> {
-    app.state::<BrowserPages>().forget(key).await;
+    app.state::<BrowserPages>().forget(key);
     engine::forget(app, key).await
 }
 
@@ -118,7 +100,7 @@ pub(crate) async fn phone_browser_load(
     panel: BrowserId,
     url: String,
 ) -> Result<(), String> {
-    let (key, loaded) = app.state::<BrowserPages>().load(&at, &panel, &url).await?;
+    let (key, loaded) = app.state::<BrowserPages>().load(&at, &panel, &url)?;
     engine::load(&app, &key, loaded.as_str()).await
 }
 

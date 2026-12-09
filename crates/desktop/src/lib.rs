@@ -137,7 +137,9 @@ pub fn run(launch: Launch) -> anyhow::Result<()> {
                 }
                 update::start(app.handle(), Arc::clone(&ui), file);
             }
-            app.manage(BrowserPages::new(app.handle().clone()));
+            app.manage(BrowserPages::new(app.handle().clone())?);
+            #[cfg(target_os = "macos")]
+            octopus_shell::webkit::follow_door(app.handle(), app.state::<BrowserPages>().entrance());
             if install.is_none()
                 && ui.ui().prefs.skill
                 && let Err(error) = (skill.0)()

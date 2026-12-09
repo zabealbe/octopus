@@ -8,5 +8,18 @@
 	<string>octopus</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>octopus sends your microphone to the terminal you hold, while a program in it records.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>localhost</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
 </dict>
 </plist>
