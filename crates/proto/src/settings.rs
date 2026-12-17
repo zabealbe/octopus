@@ -43,6 +43,8 @@ impl AgentFlags {
 pub enum Setting {
     /// The sections by name in the order the user dragged them to.
     SectionOrder(Vec<String>),
+    /// The tasks by key in the order the user dragged them to.
+    TaskOrder(Vec<String>),
     /// The collapsed sections by name.
     Collapsed(Vec<String>),
     /// The flags each harness's agents start with, by harness id.
@@ -59,6 +61,7 @@ impl Setting {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 pub struct Current {
     pub section_order: Vec<String>,
+    pub task_order: Vec<String>,
     pub collapsed: Vec<String>,
     pub agent_flags: BTreeMap<String, AgentFlags>,
 }
@@ -214,6 +217,7 @@ impl Settings {
         for setting in self.newest() {
             match setting.clone() {
                 Setting::SectionOrder(order) => current.section_order = order,
+                Setting::TaskOrder(order) => current.task_order = order,
                 Setting::Collapsed(collapsed) => current.collapsed = collapsed,
                 Setting::AgentFlags(flags) => current.agent_flags = flags,
             }

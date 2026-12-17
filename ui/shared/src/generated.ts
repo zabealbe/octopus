@@ -308,9 +308,9 @@ export type ZoomStep = "in" | "out" | "reset";
 
 export type AgentFlags = string;
 
-export type Setting = { "setting": "section_order", "value": Array<string> } | { "setting": "collapsed", "value": Array<string> } | { "setting": "agent_flags", "value": { [key in string]: AgentFlags } };
+export type Setting = { "setting": "section_order", "value": Array<string> } | { "setting": "task_order", "value": Array<string> } | { "setting": "collapsed", "value": Array<string> } | { "setting": "agent_flags", "value": { [key in string]: AgentFlags } };
 
-export type Current = { section_order: Array<string>, collapsed: Array<string>, agent_flags: { [key in string]: AgentFlags }, };
+export type Current = { section_order: Array<string>, task_order: Array<string>, collapsed: Array<string>, agent_flags: { [key in string]: AgentFlags }, };
 
 export type Prefs = { pinned: boolean, surface: Surface, split: Split, view: View, 
 /**

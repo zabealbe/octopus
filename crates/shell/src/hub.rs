@@ -263,6 +263,7 @@ impl Hub {
                 eprintln!("octopus app: follow the account: {error:#}");
             }
             emit(&self.app, ACCOUNT_EVENT, self.account());
+            self.model_changed.notify_one();
             let connected: Vec<Arc<Connection>> =
                 lock(&self.state).links.values().filter_map(|link| link.connection.clone()).collect();
             for connection in connected {
@@ -828,7 +829,8 @@ impl Hub {
         let tasks =
             task_views(&state.caches, &state.waking, |server, holder| state.held_here(&self.me, server, holder));
         let unread = state.links.keys().filter(|server| !state.caches.contains_key(*server)).cloned().collect();
-        Model { version, lists: lists(&state.caches, &state.waking), tasks, unread }
+        let order = self.me.account.settings().current().task_order;
+        Model { version, lists: lists(&state.caches, &state.waking, &order), tasks, unread }
     }
 
     /// Focuses the task, its agent waking until the server's answer reaches this client's cache.

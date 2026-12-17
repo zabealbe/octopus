@@ -1,7 +1,7 @@
 import { createEffect, createRoot, createSignal } from "solid-js";
 import { chase, endLift, holdLift, LANDS_MS, raise, release, rest, type Start } from "./lift";
 import { reduced } from "./motion";
-import { inOrder, moveTo } from "./sectionOrder";
+import { inOrder, moveTo } from "./order";
 import { slotAmong } from "./slot";
 import { report } from "./state";
 

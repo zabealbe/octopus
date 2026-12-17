@@ -3,7 +3,7 @@ import { backend } from "./backend.ts";
 import { each } from "./errors.ts";
 import type { Entry, EntryKind, FilesChanged, TaskRef, TaskView } from "./generated.ts";
 import { fetched, openingOf, renderingOf, SNIFF_BYTES, textOf, type MediaKind } from "./opening.ts";
-import { moveTo } from "./sectionOrder.ts";
+import { moveTo } from "./order.ts";
 import { isLocal, report } from "./state.ts";
 
 type Monaco = typeof import("./monaco");

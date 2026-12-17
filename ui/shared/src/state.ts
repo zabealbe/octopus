@@ -20,7 +20,7 @@ import {
   type View,
   type ZoomStep,
 } from "./generated.ts";
-import { inSectionOrder } from "./sectionOrder.ts";
+import { inSectionOrder } from "./order.ts";
 
 export const [model, setModel] = createStore<Model>({
   version: -1,
@@ -43,7 +43,7 @@ export const [account, setAccount] = createSignal<AccountView>({
   device: "",
   member: true,
   devices: [],
-  settings: { section_order: [], collapsed: [], agent_flags: {} },
+  settings: { section_order: [], task_order: [], collapsed: [], agent_flags: {} },
 });
 
 /** The state both layers render, owned by the app; every change goes through it and returns as a newer `Ui`. */
@@ -102,6 +102,7 @@ export function toggleCollapsed(section: string) {
   return setSetting({ setting: "collapsed", value }).catch(report);
 }
 export const orderSections = (names: string[]) => setSetting({ setting: "section_order", value: names }).catch(report);
+export const orderTasks = (keys: string[]) => setSetting({ setting: "task_order", value: keys });
 /** Empty flags drop the harness's entry. */
 export function setAgentFlags(harness: string, flags: string) {
   const { [harness]: _, ...others } = account().settings.agent_flags;

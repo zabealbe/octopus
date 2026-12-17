@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inOrder, inSectionOrder, moveTo, placeAmong } from "./sectionOrder.ts";
+import { inOrder, inSectionOrder, moveTo, placeAmong } from "./order.ts";
 
 const named = (...names: string[]) => names.map((name) => ({ name }));
 const names = (items: { name: string }[]) => items.map((item) => item.name);

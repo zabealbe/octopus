@@ -203,7 +203,9 @@ fn columns<'a>(
         .collect()
 }
 
-pub fn lists(caches: &BTreeMap<String, Cache>, waking: &Waking) -> Lists {
+/// Every section's tasks, each list in `order`, the tasks' keys in the order the user dragged them to, and the tasks
+/// `order` lacks after them by title.
+pub fn lists(caches: &BTreeMap<String, Cache>, waking: &Waking, order: &[String]) -> Lists {
     let mut placed: Vec<Placed> = caches
         .iter()
         .flat_map(|(server, cache)| {
@@ -215,7 +217,14 @@ pub fn lists(caches: &BTreeMap<String, Cache>, waking: &Waking) -> Lists {
             })
         })
         .collect();
-    placed.sort_by(|a, b| (a.task.title.to_lowercase(), &a.at).cmp(&(b.task.title.to_lowercase(), &b.at)));
+    let rank: HashMap<&str, usize> = order.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
+    placed.sort_by_cached_key(|task| {
+        (
+            rank.get(task.at.key().as_str()).copied().unwrap_or(order.len()),
+            task.task.title.to_lowercase(),
+            task.at.clone(),
+        )
+    });
     let index: HashMap<(String, TaskId), usize> =
         placed.iter().enumerate().map(|(i, task)| ((task.at.server.clone(), task.at.task.clone()), i)).collect();
     for task in &mut placed {
@@ -375,7 +384,7 @@ pub(crate) mod tests {
             ),
             ("mac-mini".into(), mac_mini),
         ]);
-        let lists = lists(&caches, &Waking::new());
+        let lists = lists(&caches, &Waking::new(), &[]);
         let names: Vec<(&str, u32)> =
             lists.sections.iter().map(|section| (section.name.as_str(), section.live)).collect();
         assert_eq!(names, [("dotfiles", 0), ("octopus", 2), ("scratch", 0)]);
@@ -407,7 +416,7 @@ pub(crate) mod tests {
                 ],
             ),
         )]);
-        let lists = lists(&caches, &Waking::new());
+        let lists = lists(&caches, &Waking::new(), &[]);
         let octopus = section(&lists, "octopus");
         assert_eq!(
             rows(&octopus.groups, TaskState::Pinned),
@@ -433,6 +442,29 @@ pub(crate) mod tests {
             [("leftover", 0, None), ("shipped", 0, None), ("follow-up", 1, Some(TaskState::Pinned))]
         );
         assert_eq!(rows(&section(&lists, "acme").groups, TaskState::Pinned), [("elsewhere", 0, None)]);
+    }
+
+    #[test]
+    fn dragged_tasks_lead_their_list_in_the_dragged_order_and_the_rest_follow_by_title() {
+        let caches = BTreeMap::from([(
+            "mac-mini".into(),
+            cache(
+                &[("wsp_a", "octopus")],
+                vec![
+                    task("tsk_1", "wsp_a", None, "alpha", TaskState::Pinned),
+                    task("tsk_2", "wsp_a", None, "beta", TaskState::Pinned),
+                    task("tsk_3", "wsp_a", None, "gamma", TaskState::Pinned),
+                    task("tsk_4", "wsp_a", Some("tsk_1"), "one", TaskState::Pinned),
+                    task("tsk_5", "wsp_a", Some("tsk_1"), "two", TaskState::Pinned),
+                ],
+            ),
+        )]);
+        let order = ["mac-mini/tsk_5", "mac-mini/tsk_gone", "mac-mini/tsk_3"].map(String::from);
+        let lists = lists(&caches, &Waking::new(), &order);
+        assert_eq!(
+            rows(&section(&lists, "octopus").groups, TaskState::Pinned),
+            [("gamma", 0, None), ("alpha", 0, None), ("two", 1, None), ("one", 1, None), ("beta", 0, None)]
+        );
     }
 
     #[test]
