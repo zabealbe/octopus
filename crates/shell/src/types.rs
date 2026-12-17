@@ -22,8 +22,8 @@ use crate::browsing::{
 use crate::client_menu::{Appearance, ZOOMS, Zoom, ZoomStep};
 use crate::commands::{Boot, NewTask, ShownLink, ShownOffer};
 use crate::hub::{
-    ACCOUNT_EVENT, AccountView, DeviceView, FILES_CHANGED_EVENT, FilesChanged, MODEL_EVENT, Model, SERVERS_EVENT,
-    ServerView,
+    ACCOUNT_EVENT, AccountView, AskingView, DeviceView, FILES_CHANGED_EVENT, FilesChanged, LetInView, MODEL_EVENT,
+    Model, SERVERS_EVENT, ServerView,
 };
 use crate::microphone::MICROPHONE_DENIED_EVENT;
 use crate::task_lists::{Column, Glyph, Lists, Row, Section, TaskRef, WorkspaceRef};
@@ -87,6 +87,8 @@ pub fn render() -> String {
         ShownLink,
         AccountView,
         DeviceView,
+        AskingView,
+        LetInView,
         TaskRef,
         Glyph,
         Row,

@@ -3,11 +3,14 @@ use std::io;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::account::AccountId;
+use crate::account::{AccountId, Signed};
 use crate::schema::{self, Fields};
 use crate::types::{Stream, Task, TaskId, Workspace, WorkspaceId};
+
+/// The longest line a client reads from a server, and a server from a device its account does not hold yet.
+pub const FRAME_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -111,8 +114,16 @@ pub enum Error {
     Internal { message: String },
     #[error("this client is not paired with the server; pair it with an invite first")]
     Unpaired,
+    /// The signed removal that put the device out of the account, beside the account's admissions, which let the device
+    /// check a removal signed by a device it never heard of.
+    #[error("this device was removed from its account")]
+    Removed { account: AccountId, admissions: Vec<Signed>, removal: Box<Signed> },
     #[error("the pairing code is spent, expired, or another server's")]
     CodeRefused,
+    #[error("the link is expired, spent, or ended; make a new one")]
+    LinkEnded,
+    #[error("the offering device declined it")]
+    Declined,
 }
 
 impl Error {
@@ -169,7 +180,7 @@ pub async fn open<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, header: &im
 /// Reads the one `Outcome` line next on `stream`, leaving every later byte unread.
 pub async fn read_outcome<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Outcome> {
     let mut reply = Vec::new();
-    BufReader::with_capacity(REPLY_BUFFER, stream).read_until(b'\n', &mut reply).await?;
+    BufReader::with_capacity(REPLY_BUFFER, stream).take(FRAME_BYTES).read_until(b'\n', &mut reply).await?;
     decode_reply(&reply)
 }
 

@@ -12,17 +12,19 @@ use common::{
 };
 use octopus_client::door::{Behind, Door, Entrance};
 use octopus_client::servers::{self, Address, Servers};
-use octopus_client::{CallError, Connection, DataStream, Identity};
-use octopus_proto::account::{Change, Link};
+use octopus_client::{CallError, Connection, DataStream, Identity, Reached, linking, removal};
+use octopus_proto::account::{Change, Holds};
 use octopus_proto::device::DeviceKey;
 use octopus_proto::ops::{
-    AccountSync, BrowserClose, BrowserMove, BrowserOpen, BrowserReport, PairedClient, PairingForget, PairingList,
-    PairingOffer, TaskGet, TermClaim, TermSend,
+    AccountAsk, AccountAsked, AccountSync, BrowserClose, BrowserMove, BrowserOpen, BrowserReport, Joining,
+    PairedClient, PairingList, PairingOffer, PairingTrust, TaskGet, TermClaim, TermSend,
 };
-use octopus_proto::pairing::Invite;
+use octopus_proto::pairing::{Invite, Link, Reach, Secret, draw, link_id, link_proof};
+use octopus_proto::remote::Dialer;
 use octopus_proto::settings::{Setting, Settings};
 use octopus_proto::types::{BrowserId, BrowserPanel, BrowserTarget, Mode, ReadDir, Stream, Task, TaskId};
-use octopus_proto::{Error, Event};
+use octopus_proto::{Error, Event, Op, Request, line};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -30,16 +32,21 @@ use tokio::net::{TcpListener, TcpStream};
 async fn device(connection: &Connection, of: &Identity) -> PairedClient {
     let accounts = connection.call(&PairingList {}).await.expect("pairing.list").accounts;
     let mut devices = accounts.into_iter().flat_map(|account| account.devices);
-    devices.find(|device| device.key == of.key.public()).expect("the server lists the device")
+    devices.find(|device| device.id == of.key().id()).expect("the server lists the device")
 }
 
 async fn offer(running: &Running) -> Invite {
     connect(&running.socket, "owner").await.call(&PairingOffer {}).await.expect("pairing.offer").invite
 }
 
+fn reach(running: &Running) -> Reach {
+    let (server, endpoint) = (running.server.device().id(), running.server.device().public().endpoint());
+    Reach { server, endpoint, relay: running.server.relay().clone() }
+}
+
 /// The server as a client reaches it through its relay alone.
 fn remote(running: &Running) -> Address {
-    Address::Remote { key: running.server.device().public(), relay: running.server.relay().clone() }
+    reach(running).into()
 }
 
 async fn paired(running: &Running, me: &Identity) -> Connection {
@@ -48,16 +55,23 @@ async fn paired(running: &Running, me: &Identity) -> Connection {
     Connection::connect(&listed.address, me).await.expect("connect over iroh")
 }
 
-/// A link through `running` that admits one device to `of`'s account.
-async fn link(running: &Running, of: &Identity, on: &Connection) -> Link {
-    let (invite, secret, _) = of.account.update(|kept| Ok(kept.account.invite(&of.key))).expect("invite");
-    on.sync_account(of).await.expect("sync the invite");
-    let (server, relay) = (running.server.device().public(), running.server.relay().clone());
-    Link { server, relay, account: of.account.account().id(), invite, secret }
+/// Lets `who` into `of`'s account over `on` as the new device it asks as, once both show the same digits, then has it
+/// join, telling the `reached` servers of the account it leaves.
+async fn join(on: &Connection, of: &Identity, who: &Identity, reached: &[Reached]) {
+    let (link, _) = linking::open_link(on, of).await.expect("account.offer");
+    let asked = async { linking::asked(on, &link.secret).await.expect("account.asked").expect("it asks") };
+    let (asking, asked) = tokio::join!(linking::ask_in(&link, who), asked);
+    let asking = asking.expect("account.ask");
+    assert_eq!((asked.name.as_str(), &asked.number), (who.name().as_str(), &asking.number));
+    let (let_in, admitted) = tokio::join!(asking.answered(), linking::admit(on, of, &link.secret, asked));
+    admitted.expect("account.answer");
+    linking::join(let_in.expect("let in"), who, reached).await.expect("join");
 }
 
-fn forget(of: &Identity) -> PairingForget {
-    PairingForget { account: of.account.account().id() }
+/// Has `of`'s account forget the server `running`, and tells the server, which stops trusting the account.
+async fn forget(running: &Running, of: &Identity) {
+    of.account.append(Change::ForgetServer { server: running.server.device().id() }).expect("forget");
+    Connection::sever(&remote(running), of).await.expect("tell the server");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -84,11 +98,11 @@ async fn only_a_client_that_spent_a_code_reaches_a_remote_server() {
     assert!(format!("{refused:#}").contains("not paired"), "{refused:#}");
     servers::pair(&invite, &laptop).await.expect("pair");
     let spent = servers::pair(&invite, &identity("desk", &DeviceKey::generate())).await.expect_err("spent");
-    assert!(format!("{spent:#}").contains("no pairing code or link is on offer"), "{spent:#}");
+    assert_eq!(format!("{spent:#}"), Error::CodeRefused.to_string());
     let (fresh, namesake) = (offer(&running).await, identity("laptop", &DeviceKey::generate()));
     let refused = servers::pair(&fresh, &namesake).await;
     assert!(format!("{:#}", refused.expect_err("a namesake")).contains("belongs to another device"));
-    connect(&running.socket, "owner").await.call(&forget(&laptop)).await.expect("forget");
+    forget(&running, &laptop).await;
     servers::pair(&fresh, &namesake).await.expect("the refusal left the code unspent");
     let laptop = namesake;
 
@@ -96,10 +110,8 @@ async fn only_a_client_that_spent_a_code_reaches_a_remote_server() {
     eventually("a heartbeat round trip", async || connection.rtt().is_some()).await;
     let client = device(&connection, &laptop).await;
     assert!(client.name == "laptop" && client.connected && client.seen_at.is_some(), "{client:?}");
-    assert_eq!(client.key, laptop.key.public(), "the list carries the key the client is pinned by");
-    let unknown = connection.call(&forget(&identity("desk", &DeviceKey::generate()))).await;
-    assert!(matches!(unknown, Err(CallError::Server(Error::NotFound { .. }))), "{unknown:?}");
-    let desk = identity("desk", &laptop.key);
+    assert_eq!(client.id, laptop.key().id(), "the list carries the id the client is pinned by");
+    let desk = identity("desk", &laptop.key());
     let renamed = Connection::connect(&remote(&running), &desk).await.expect("a renamed client");
     let client = device(&renamed, &laptop).await;
     assert_eq!(client.name, "desk", "a paired client goes by the name its hello gives");
@@ -111,14 +123,23 @@ async fn only_a_client_that_spent_a_code_reaches_a_remote_server() {
     assert!(list().await.connected, "the device stays connected while its connection under the old name is open");
     servers::pair(&offer(&running).await, &identity("phone", &DeviceKey::generate())).await.expect("pair a phone");
     let namesake =
-        Connection::connect(&remote(&running), &identity("phone", &laptop.key)).await.err().expect("a namesake");
+        Connection::connect(&remote(&running), &identity("phone", &laptop.key())).await.err().expect("a namesake");
     assert!(format!("{namesake:#}").contains("belongs to another device"), "{namesake:#}");
 
     let second_process =
-        Connection::connect(&remote(&running), &identity("laptop", &laptop.key)).await.expect("a second");
+        Connection::connect(&remote(&running), &identity("laptop", &laptop.key())).await.expect("a second");
     for open in [&connection, &second_process] {
         open.call(&PairingList {}).await.expect("both processes of one device stay connected");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_of_the_device_running_the_server_is_refused_to_another_accounts_device() {
+    let (_dir, running) = relayed_server().await;
+    let laptop = identity("laptop", &DeviceKey::generate());
+    Connection::connect(&common::local(&running.socket), &laptop).await.expect("the laptop registers its account");
+    let refused = servers::pair(&offer(&running).await, &identity("laptop", &DeviceKey::generate())).await;
+    assert!(format!("{:#}", refused.expect_err("a namesake")).contains("belongs to another device"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -161,11 +182,11 @@ async fn a_terminal_lock_follows_its_holders_key_and_not_a_name_it_gave_up() {
     let (id, _shown) = held_terminal(dir.path(), &holder).await;
     let (on_socket, over_iroh) = (common::local(&running.socket), remote(&running));
 
-    let renamed = Connection::connect(&over_iroh, &identity("desk", &laptop.key)).await.expect("rename the laptop");
+    let renamed = Connection::connect(&over_iroh, &identity("desk", &laptop.key())).await.expect("rename the laptop");
     let panel = task(&renamed, &id).await.panels.remove(0);
     assert_eq!(holder_name(&panel), Some("desk"), "the lock is labelled with its holder's new name");
     let write = TermSend { take_lock: false, ..send(&id, "agent", "x") };
-    let impostor = Connection::connect(&over_iroh, &identity("laptop", &phone.key)).await.expect("a freed name");
+    let impostor = Connection::connect(&over_iroh, &identity("laptop", &phone.key())).await.expect("a freed name");
     let local = Connection::connect(&on_socket, &local_laptop).await.expect("connect on the socket");
     for other in [&impostor, &local] {
         let written = other.call(&write).await;
@@ -187,20 +208,24 @@ async fn a_terminal_lock_follows_its_holders_key_and_not_a_name_it_gave_up() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn forgetting_a_device_closes_its_connections_and_frees_every_lock_it_holds() {
+async fn a_server_its_account_forgets_closes_the_accounts_connections_frees_its_locks_and_wants_a_new_invite() {
     let (dir, running) = relayed_server().await;
     let laptop = identity("laptop", &DeviceKey::generate());
     let holder = paired(&running, &laptop).await;
     let (id, _shown) = held_terminal(dir.path(), &holder).await;
 
+    forget(&running, &laptop).await;
     let owner = connect(&running.socket, "owner").await;
-    owner.call(&forget(&laptop)).await.expect("forget the laptop");
     assert_eq!(holder_name(&task(&owner, &id).await.panels[0]), None);
     let closed = tokio::time::timeout(Duration::from_secs(5), holder.closed()).await.expect("the connection closes");
-    assert!(closed.contains("no longer a member"), "{closed}");
+    assert!(closed.contains("no account this server trusts"), "{closed}");
     let claim = TermClaim { task: id.clone(), panel: "agent".into(), cols: 80, rows: 24 };
-    assert!(holder.call(&claim).await.is_err(), "a forgotten device claims nothing");
-    assert_eq!(holder_name(&task(&owner, &id).await.panels[0]), None);
+    assert!(holder.call(&claim).await.is_err(), "a device of a forgetting account claims nothing");
+    let trusted = owner.call(&PairingList {}).await.expect("pairing.list").accounts;
+    let forgotten = laptop.account.account().id();
+    assert!(trusted.iter().all(|paired| paired.account != forgotten), "its log is dropped");
+    let back = Connection::connect(&remote(&running), &laptop).await.err().expect("coming back takes an invite");
+    assert!(format!("{back:#}").contains("no pairing code or link is on offer"), "{back:#}");
 }
 
 fn open(task: &TaskId, url: &str, panel: BrowserTarget) -> BrowserOpen {
@@ -371,66 +396,333 @@ async fn by_socks(door: &Entrance, password: &str, host: &str, port: u16, reques
     Some(reply)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_connection_whose_device_proof_fails_is_closed_unread() {
-    let (_dir, running) = relayed_server().await;
-    let relay = running.server.relay().clone();
-    let forger = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(relay.clone())))
+/// An endpoint of no octopus client, offering `kx_groups` alone.
+async fn forger(running: &Running, kx_groups: Vec<&'static dyn SupportedKxGroup>) -> iroh::Endpoint {
+    let provider = CryptoProvider { kx_groups, ..aws_lc_rs::default_provider() };
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .crypto_provider(Arc::new(provider))
+        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(running.server.relay().clone())))
         .bind()
         .await
-        .expect("bind");
-    let server = running.server.device().public().endpoint();
-    let connection = forger.connect(iroh::EndpointAddr::new(server).with_relay_url(relay), b"octopus/1").await;
-    let connection = connection.expect("the handshake completes");
-    let mut proof = connection.open_uni().await.expect("open the proof stream");
-    let unsigned = [identity("laptop", &DeviceKey::generate()).key.public().as_bytes().as_slice(), &[0u8; 64]].concat();
-    proof.write_all(&unsigned).await.expect("send the proof");
-    proof.finish().expect("finish the proof");
-    let closed = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await.expect("closed");
-    assert!(closed.to_string().contains("no valid device proof"), "{closed}");
+        .expect("bind")
+}
+
+async fn raw(forger: &iroh::Endpoint, running: &Running) -> Result<iroh::endpoint::Connection, String> {
+    let Reach { endpoint, relay, .. } = reach(running);
+    let dialled = forger.connect(iroh::EndpointAddr::new(endpoint).with_relay_url(relay), b"octopus/2").await;
+    dialled.map_err(|error| format!("{error:#}"))
+}
+
+/// The proof of `device` a client sends on `connection`.
+fn proof(device: &DeviceKey, connection: &iroh::endpoint::Connection) -> Vec<u8> {
+    const LABEL: &[u8] = b"octopus device proof";
+    let mut secret = [0; 32];
+    connection.export_keying_material(&mut secret, LABEL, b"client").expect("the session's secret");
+    let signature = device.sign(&[LABEL, b"client", &secret].concat());
+    let bytes = |spelled: serde_json::Value| STANDARD.decode(spelled.as_str().expect("a string")).expect("base64");
+    let keys = bytes(serde_json::to_value(device.public()).expect("keys"));
+    [keys, bytes(serde_json::to_value(signature).expect("a signature"))].concat()
+}
+
+/// Why the server closes `connection` once `proof` is sent on it.
+async fn refusal(connection: &iroh::endpoint::Connection, proof: &[u8]) -> String {
+    let mut stream = connection.open_uni().await.expect("open the proof stream");
+    stream.write_all(proof).await.expect("send the proof");
+    stream.finish().expect("finish the proof");
+    let closed = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+    closed.expect("the server closes it").to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_linked_device_brings_its_servers_and_a_removal_shuts_it_out_of_every_one() {
+async fn a_proof_counts_on_its_own_connection_alone_and_only_under_both_signatures() {
+    let (_dir, running) = relayed_server().await;
+    let forger = forger(&running, vec![aws_lc_rs::kx_group::X25519MLKEM768]).await;
+    let device = DeviceKey::generate();
+    let first = raw(&forger, &running).await.expect("the handshake completes");
+    let lifted = proof(&device, &first);
+    let valid = refusal(&first, &lifted).await;
+    assert!(valid.contains("no pairing code or link is on offer"), "the proof itself is good: {valid}");
+
+    let mut unsigned = lifted.clone();
+    let half = unsigned.len() - 100;
+    unsigned[half..].fill(0);
+    for proof in [lifted, unsigned] {
+        let second = raw(&forger, &running).await.expect("the handshake completes");
+        let refused = refusal(&second, &proof).await;
+        assert!(refused.contains("no valid device proof"), "{refused}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_offering_no_post_quantum_key_exchange_gets_no_connection() {
+    let (_dir, running) = relayed_server().await;
+    let classical = forger(&running, vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1]).await;
+    let refused = tokio::time::timeout(Duration::from_secs(10), raw(&classical, &running)).await.expect("an answer");
+    assert!(refused.is_err(), "a classical handshake completed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_refuses_an_endpoint_that_is_not_the_server_its_invite_pins() {
+    let (_dir, running) = relayed_server().await;
+    let mut invite = offer(&running).await;
+    invite.reach.server = DeviceKey::generate().id();
+    let refused = servers::pair(&invite, &identity("phone", &DeviceKey::generate())).await.expect_err("an impostor");
+    assert!(format!("{refused:#}").contains("did not prove it is that server"), "{refused:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_who_hold_every_place_keep_no_device_from_pairing() {
+    let (_dir, running) = relayed_server().await;
+    let invite = offer(&running).await;
+    let dialer = Dialer::bind().await.expect("bind");
+    let mut strangers = Vec::new();
+    for _ in 0..16 {
+        strangers.push(dialer.connect(&DeviceKey::generate(), &reach(&running)).await.expect("a stranger waits"));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    servers::pair(&invite, &identity("phone", &DeviceKey::generate())).await.expect("pair past the strangers");
+    let closed =
+        tokio::time::timeout(Duration::from_secs(2), strangers[0].closed()).await.expect("the longest waiting");
+    assert!(closed.to_string().contains("waited longest"), "{closed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaked_link_lets_nobody_in_unapproved_and_takes_one_device() {
+    let (_dir, running) = relayed_server().await;
+    let [laptop, thief, late] = ["laptop", "thief", "late"].map(|name| identity(name, &DeviceKey::generate()));
+    let on_laptop = Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect");
+    let (link, _) = linking::open_link(&on_laptop, &laptop).await.expect("account.offer");
+    let link = link.to_string().parse::<Link>().expect("a link");
+    let decline = async {
+        let asked = linking::asked(&on_laptop, &link.secret).await.expect("account.asked").expect("the thief asks");
+        assert_eq!(asked.name, "thief");
+        linking::refuse(&on_laptop, &link.secret).await.expect("decline");
+    };
+    let (asking, ()) = tokio::join!(linking::ask_in(&link, &thief), decline);
+    let refused = asking.expect("the thief asks").answered().await.err().expect("the thief is declined");
+    assert_eq!(format!("{refused:#}"), Error::Declined.to_string());
+    assert_eq!(laptop.account.state().members.len(), 1, "nobody joined");
+    let spent = linking::ask_in(&link, &late).await.err().expect("the link took one device");
+    assert_eq!(format!("{spent:#}"), Error::LinkEnded.to_string());
+
+    let (link, _) = linking::open_link(&on_laptop, &laptop).await.expect("account.offer");
+    let second_ask_ends_it = async {
+        let first = on_laptop.call(&AccountAsked { link: link_id(&link.secret), reveal: None }).await;
+        assert!(matches!(first, Ok(Some(Joining::Asks(_)))), "{first:?}");
+        let second = linking::ask_in(&link, &late).await.err().expect("a second device asks");
+        assert!(format!("{second:#}").contains("ended"), "{second:#}");
+        let reveal = AccountAsked { link: link_id(&link.secret), reveal: Some(draw()) };
+        assert!(on_laptop.call(&reveal).await.is_err(), "the link is gone");
+    };
+    let (first, ()) = tokio::join!(linking::ask_in(&link, &thief), second_ask_ends_it);
+    assert!(format!("{:#}", first.err().expect("the first asker loses the link too")).contains("ended"));
+}
+
+/// The link's server knows the link's id, what every device shows, and nothing of the secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_links_server_can_neither_ask_in_a_devices_place_nor_answer_with_another_account() {
+    let (_dir, running) = relayed_server().await;
+    let [laptop, phone] = ["laptop", "phone"].map(|name| identity(name, &DeviceKey::generate()));
+    let on_laptop = Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect");
+
+    let (link, _) = linking::open_link(&on_laptop, &laptop).await.expect("account.offer");
+    let (planted, dialer) = (DeviceKey::generate(), Dialer::bind().await.expect("bind"));
+    let connection = dialer.connect(&planted, &link.reach).await.expect("dial");
+    let (mut send, _receive) = connection.open_bi().await.expect("open a stream");
+    let proof = link_proof(&Secret::random(), &planted.id(), "phone");
+    let ask = AccountAsk { link: link_id(&link.secret), name: "phone".into(), proof, commitment: draw() };
+    let args = serde_json::to_value(ask).expect("args");
+    let ask = line(&Request { id: 1, op: AccountAsk::NAME.into(), args });
+    send.write_all(ask.as_bytes()).await.expect("ask");
+    let refused = linking::asked(&on_laptop, &link.secret).await.err().expect("the laptop's user is never asked");
+    assert!(format!("{refused:#}").contains("never read the link"), "{refused:#}");
+
+    let (mut link, _) = linking::open_link(&on_laptop, &laptop).await.expect("account.offer");
+    link.account = identity("elsewhere", &DeviceKey::generate()).account.account().id();
+    let approve = async {
+        let asked = linking::asked(&on_laptop, &link.secret).await.expect("account.asked").expect("it asks");
+        let admitted = linking::admit(&on_laptop, &laptop, &link.secret, asked).await;
+        assert!(format!("{:#}", admitted.expect_err("refused")).contains("did not ask to join"));
+        let ended = linking::refuse(&on_laptop, &link.secret).await.expect_err("the refused admission ended it");
+        assert!(format!("{ended:#}").contains("ended"), "{ended:#}");
+    };
+    let (asking, ()) = tokio::join!(linking::ask_in(&link, &phone), approve);
+    let swapped = asking.expect("it asks").answered().await.err().expect("its consent names another account");
+    assert!(format!("{swapped:#}").contains("declined"), "{swapped:#}");
+    assert_eq!(laptop.account.state().members.len(), 1, "the laptop's copy took nothing the server refused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_joins_as_a_new_device_and_the_account_it_leaves_loses_its_servers() {
     let (_laptop_dir, laptop_server) = relayed_server().await;
     let (_desk_dir, desk) = relayed_server().await;
     let (laptop, phone) = (identity("laptop", &DeviceKey::generate()), identity("phone", &DeviceKey::generate()));
     let on_laptop = Connection::connect(&common::local(&laptop_server.socket), &laptop).await.expect("connect");
-    paired(&desk, &phone).await;
+    let on_desk = Arc::new(paired(&desk, &phone).await);
+    let (old, left) = (phone.key().id(), phone.account.account().id());
 
-    let link = link(&laptop_server, &laptop, &on_laptop).await;
-    let account = link.account;
-    let spare = link.to_string().parse::<Link>().expect("a link");
-    servers::join(&link, &phone).await.expect("join");
-    let spent =
-        servers::join(&spare, &identity("tablet", &DeviceKey::generate())).await.expect_err("a link joins one device");
-    assert!(format!("{spent:#}").contains("expires or is spent"), "{spent:#}");
-    assert_eq!(phone.account.account().id(), account);
-
+    join(&on_laptop, &laptop, &phone, &[("desk".into(), on_desk)]).await;
+    assert_eq!(phone.account.account().id(), laptop.account.account().id());
+    assert_ne!(phone.key().id(), old, "the phone joined with a new key");
     let reachable = Servers::default().reachable(&phone);
-    let mut addresses: Vec<String> = reachable.iter().map(|server| server.address.to_string()).collect();
-    let mut both = [remote(&laptop_server).to_string(), remote(&desk).to_string()];
-    addresses.sort();
-    both.sort();
-    assert_eq!(addresses, both, "the phone reaches the laptop's server and its own, each under a name of its own");
-    let mut over_iroh = Vec::new();
-    for server in &reachable {
-        over_iroh.push(Connection::connect(&server.address, &phone).await.expect("the phone reaches both servers"));
-    }
-    on_laptop.sync_account(&laptop).await.expect("sync");
-    let desk_address = remote(&desk);
-    let unpaired = Connection::connect(&desk_address, &laptop).await.expect("the desk follows the phone's account");
+    let addresses: Vec<String> = reachable.iter().map(|server| server.address.to_string()).collect();
+    assert_eq!(addresses, [remote(&laptop_server).to_string()], "the phone reaches the account's servers alone");
+    Connection::connect(&reachable[0].address, &phone).await.expect("the phone reaches the laptop's server");
+    let owner = connect(&desk.socket, "owner").await;
+    let trusted = owner.call(&PairingList {}).await.expect("pairing.list").accounts;
+    let dropped = trusted.iter().all(|paired| paired.account != left);
+    assert!(dropped, "the account the phone left has no device in, so the desk dropped it");
+}
 
-    laptop.account.append(&laptop.key, Change::Remove { device: phone.key.public() }).expect("remove");
-    on_laptop.sync_account(&laptop).await.expect("sync the removal");
-    unpaired.sync_account(&laptop).await.expect("sync the removal to the desk");
-    for connection in &over_iroh {
-        let closed = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await.expect("closes");
-        assert!(closed.contains("no longer a member"), "{closed}");
+#[tokio::test(flavor = "multi_thread")]
+async fn the_removal_that_reaches_a_server_first_wins_and_the_removed_device_finds_no_way_back_in() {
+    let (_laptop_dir, laptop_server) = relayed_server().await;
+    let (_desk_dir, desk) = relayed_server().await;
+    let [laptop, phone, guest] = ["laptop", "phone", "guest"].map(|name| identity(name, &DeviceKey::generate()));
+    let on_laptop = Connection::connect(&common::local(&laptop_server.socket), &laptop).await.expect("connect");
+    join(&on_laptop, &laptop, &phone, &[]).await;
+    let laptop_on_desk = Arc::new(paired(&desk, &laptop).await);
+    let on_desk = Connection::connect(&remote(&desk), &phone).await.expect("the phone follows the account");
+    let invite = on_desk.call(&PairingOffer {}).await.expect("any device invites another account").invite;
+    servers::pair(&invite, &guest).await.expect("the guest's account is trusted beside this one");
+    let saved = on_desk.call(&PairingOffer {}).await.expect("the phone saves a code").invite;
+
+    phone.account.append(Change::Remove { device: laptop.key().id() }).expect("the phone removes the laptop");
+    let reached = [("desk".to_string(), Arc::clone(&laptop_on_desk))];
+    let untold = removal::remove(&laptop, phone.key().id(), &reached).await.expect("the laptop removes the phone");
+    assert!(untold.is_empty(), "{untold:?}");
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), on_desk.closed()).await.expect("closes");
+    assert!(closed.contains("no account this server trusts"), "{closed}");
+    let late = servers::pair(&saved, &identity("late", &DeviceKey::generate())).await.expect_err("the code went too");
+    assert_eq!(format!("{late:#}"), Error::CodeRefused.to_string());
+    let told = Connection::connect(&remote(&desk), &phone).await.err().expect("the desk put the phone out");
+    assert!(phone.in_account(), "the phone's own copy put the laptop out first, so it ignores its removal: {told:#}");
+    laptop_on_desk.sync_account(&laptop).await.expect("the laptop's removal stood, so the laptop is in");
+    let guests = Connection::connect(&remote(&desk), &guest).await.expect("no account removes another");
+    assert_eq!(device(&guests, &guest).await.name, "guest");
+
+    removal::start_over(&phone).expect("start over");
+    assert!(phone.in_account(), "a fresh account holds the phone's new key");
+    let stranger = Connection::connect(&remote(&desk), &phone).await.err().expect("a stranger to the desk");
+    assert!(format!("{stranger:#}").contains("no pairing code or link is on offer"), "{stranger:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_takes_a_removal_of_itself_only_from_a_device_its_own_copy_holds_in() {
+    let (_laptop_dir, laptop_server) = relayed_server().await;
+    let (_desk_dir, desk) = relayed_server().await;
+    let [laptop, phone, tablet] = ["laptop", "phone", "tablet"].map(|name| identity(name, &DeviceKey::generate()));
+    let on_laptop =
+        Arc::new(Connection::connect(&common::local(&laptop_server.socket), &laptop).await.expect("connect"));
+    join(&on_laptop, &laptop, &phone, &[]).await;
+    join(&on_laptop, &laptop, &tablet, &[]).await;
+    paired(&desk, &laptop).await;
+    let phone_on_desk = Connection::connect(&remote(&desk), &phone).await.expect("the phone reaches the desk");
+
+    let own = [("laptop".to_string(), Arc::clone(&on_laptop))];
+    let untold = removal::remove(&laptop, phone.key().id(), &own).await.expect("the laptop removes the phone");
+    assert!(untold.is_empty(), "{untold:?}");
+    phone.account.append(Change::Remove { device: laptop.key().id() }).expect("the phone removes the laptop");
+    phone_on_desk.sync_account(&phone).await.expect("the desk takes the phone's removal first");
+    let refused = Connection::connect(&remote(&desk), &laptop).await.err().expect("the desk put the laptop out");
+    assert!(laptop.in_account(), "a removal by a device the laptop removed stays out of its copy: {refused:#}");
+
+    tablet.account.append(Change::Remove { device: laptop.key().id() }).expect("the tablet removes the laptop");
+    Connection::connect(&remote(&laptop_server), &tablet).await.expect("the tablet delivers its removal");
+    let told = Connection::connect(&remote(&laptop_server), &laptop).await.err().expect("the laptop is out");
+    assert!(!laptop.in_account(), "a removal by a device still in is taken: {told:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_another_device_forgets_stays_forgotten_by_the_device_on_its_machine() {
+    let (_laptop_dir, laptop_server) = relayed_server().await;
+    let (_desk_dir, desk) = relayed_server().await;
+    let (laptop, phone) = (identity("laptop", &DeviceKey::generate()), identity("phone", &DeviceKey::generate()));
+    let on_laptop = Connection::connect(&common::local(&laptop_server.socket), &laptop).await.expect("connect");
+    join(&on_laptop, &laptop, &phone, &[]).await;
+    let laptop_on_desk = paired(&desk, &laptop).await;
+    Connection::connect(&remote(&desk), &phone).await.expect("the phone reaches the desk");
+
+    forget(&laptop_server, &phone).await;
+    Connection::connect(&remote(&desk), &phone).await.expect("the phone tells the desk");
+    let own = laptop_server.server.device().id();
+    let forgotten = || async {
+        let listed = laptop.account.state().servers.iter().any(|server| server.id == own);
+        let owner = connect(&laptop_server.socket, "owner").await;
+        let trusted = owner.call(&PairingList {}).await.expect("pairing.list").accounts;
+        !listed && trusted.iter().all(|paired| paired.account != laptop.account.account().id())
+    };
+    laptop_on_desk.sync_account(&laptop).await.expect("the laptop hears of the forget");
+    assert!(forgotten().await, "the laptop's copy forgets its own server");
+    for _ in 0..2 {
+        on_laptop.sync_account(&laptop).await.expect("sync on this machine");
+        laptop_on_desk.sync_account(&laptop).await.expect("sync on the desk");
+        Connection::connect(&common::local(&laptop_server.socket), &laptop).await.expect("reconnect");
+        assert!(forgotten().await, "no later sync lists or trusts it again");
     }
-    let refused = Connection::connect(&desk_address, &phone).await.err().expect("the phone is out");
-    assert!(format!("{refused:#}").contains("no pairing code or link is on offer"), "{refused:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_holding_an_invite_gets_its_removal_and_no_pairing() {
+    let (_dir, running) = relayed_server().await;
+    let (laptop, phone) = (identity("laptop", &DeviceKey::generate()), identity("phone", &DeviceKey::generate()));
+    let on_laptop = Arc::new(Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect"));
+    join(&on_laptop, &laptop, &phone, &[]).await;
+    let own = [("laptop".to_string(), Arc::clone(&on_laptop))];
+    removal::remove(&laptop, phone.key().id(), &own).await.expect("the laptop removes the phone");
+
+    let invite = offer(&running).await;
+    let refused = servers::pair(&invite, &phone).await.expect_err("a removed device pairs nothing");
+    assert!(format!("{refused:#}").contains("removed from its account"), "{refused:#}");
+    servers::pair(&invite, &identity("desk", &DeviceKey::generate())).await.expect("the code stays unspent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_another_account_signs_never_lands_and_a_device_hears_its_own_accounts() {
+    let (_dir, running) = relayed_server().await;
+    let [laptop, phone, guest] = ["laptop", "phone", "guest"].map(|name| identity(name, &DeviceKey::generate()));
+    let on_laptop = Arc::new(Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect"));
+    join(&on_laptop, &laptop, &phone, &[]).await;
+    let on_guest = paired(&running, &guest).await;
+
+    let foreign = guest.account.append(Change::Remove { device: phone.key().id() }).expect("the guest signs it");
+    on_guest.sync_account(&guest).await.expect("the guest delivers it");
+    let account = guest.account.account().id();
+    let holds = Holds { entries: Vec::new(), sets: Vec::new() };
+    let sync = AccountSync { account, holds, entries: Vec::new(), settings: Settings::new(account) };
+    let held = on_guest.call(&sync).await.expect("account.sync").holds.entries;
+    assert!(!held.contains(&foreign.id()), "no account removes a device it never admitted");
+
+    let own = [("laptop".to_string(), Arc::clone(&on_laptop))];
+    assert_eq!(Servers::default().reachable(&phone).len(), 1, "the phone reaches the account's server");
+    removal::remove(&laptop, phone.key().id(), &own).await.expect("the laptop removes the phone");
+    let told = Connection::connect(&remote(&running), &phone).await.err().expect("the phone is out");
+    let taken = phone.account.account().removal_of(&phone.key().id()).map(|removal| removal.by);
+    assert_eq!(taken, Some(laptop.key().id()), "the phone hears its own account's removal: {told:#}");
+    assert!(Servers::default().reachable(&phone).is_empty(), "a removed device keeps no servers");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_longer_than_one_reply_holds_up_no_removal_and_its_removed_writer_is_ignored_after() {
+    let (_dir, running) = relayed_server().await;
+    let [laptop, phone, tablet] = ["laptop", "phone", "tablet"].map(|name| identity(name, &DeviceKey::generate()));
+    let on_laptop = Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect");
+    join(&on_laptop, &laptop, &phone, &[]).await;
+    join(&on_laptop, &laptop, &tablet, &[]).await;
+    for at in 0..300 {
+        phone.account.append(Change::Name { name: format!("junk {at}") }).expect("append");
+    }
+    assert!(line(&phone.account.account()).len() > 1 << 20, "the flood outgrows one reply");
+    Connection::connect(&remote(&running), &phone).await.expect("the flood syncs");
+    Connection::connect(&remote(&running), &tablet).await.expect("the tablet takes the flood in parts");
+    assert!(tablet.account.account().entries.len() > 300);
+
+    removal::remove(&laptop, phone.key().id(), &[]).await.expect("remove");
+    on_laptop.sync_account(&laptop).await.expect("the removal goes out before the flood comes in");
+    assert!(laptop.account.account().entries.len() < 300, "the laptop ignores what the phone wrote once it is out");
+    let refused = Connection::connect(&remote(&running), &phone).await.err().expect("the phone is out");
+    assert!(format!("{refused:#}").contains("removed from its account"), "{refused:#}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -438,10 +730,9 @@ async fn a_setting_one_device_of_an_account_sets_reads_the_same_on_another() {
     let (_dir, running) = relayed_server().await;
     let (laptop, phone) = (identity("laptop", &DeviceKey::generate()), identity("phone", &DeviceKey::generate()));
     let on_laptop = Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect");
-    let link = link(&running, &laptop, &on_laptop).await;
-    servers::join(&link, &phone).await.expect("join");
+    join(&on_laptop, &laptop, &phone, &[]).await;
     let order = Setting::SectionOrder(vec!["willow".into(), "acme".into()]);
-    phone.account.update_settings(|settings| settings.set(&phone.key, order)).expect("set");
+    phone.account.update_settings(|settings, key| settings.set(key, order)).expect("set");
     let _on_phone = Connection::connect(&remote(&running), &phone).await.expect("connecting syncs the settings");
     on_laptop.sync_account(&laptop).await.expect("sync");
     assert_eq!(laptop.account.settings().current().section_order, ["willow", "acme"]);
@@ -450,26 +741,24 @@ async fn a_setting_one_device_of_an_account_sets_reads_the_same_on_another() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_paired_to_the_links_server_joins_through_it_and_no_other_account_writes_into_this_one() {
     let (_dir, running) = relayed_server().await;
-    let (laptop, tablet, stranger) = (
-        identity("laptop", &DeviceKey::generate()),
-        identity("tablet", &DeviceKey::generate()),
-        identity("stranger", &DeviceKey::generate()),
-    );
+    let [laptop, tablet, stranger] =
+        ["laptop", "tablet", "stranger"].map(|name| identity(name, &DeviceKey::generate()));
     let on_laptop = Connection::connect(&common::local(&running.socket), &laptop).await.expect("connect");
     paired(&running, &tablet).await;
     let intruder = paired(&running, &stranger).await;
 
     let entries = laptop.account.account().entries.len();
-    let mut forged = laptop.account.account();
-    forged.append(&stranger.key, Change::Name { name: "laptop's".into() });
-    let settings = Settings::new(forged.id());
-    let written = intruder.call(&AccountSync { account: forged, former: vec![], settings }).await;
+    let account = laptop.account.account().id();
+    let theirs = stranger.account.account().entries;
+    let holds = Holds { entries: Vec::new(), sets: Vec::new() };
+    let op = AccountSync { account, holds, entries: theirs, settings: Settings::new(account) };
+    let written = intruder.call(&op).await;
     assert!(matches!(written, Err(CallError::Server(Error::Unpaired))), "{written:?}");
+    let handed = intruder.call(&PairingTrust { account: laptop.account.account() }).await;
+    assert!(matches!(handed, Err(CallError::Server(Error::InvalidArgs { .. }))), "{handed:?}");
     on_laptop.sync_account(&laptop).await.expect("sync");
     assert_eq!(laptop.account.account().entries.len(), entries, "the stranger's entry never reached the log");
 
-    let link = link(&running, &laptop, &on_laptop).await;
-    servers::join(&link, &tablet).await.expect("a paired device joins through its server");
-    on_laptop.sync_account(&laptop).await.expect("sync");
-    assert!(laptop.account.state().is_member(&tablet.key.public()));
+    join(&on_laptop, &laptop, &tablet, &[]).await;
+    assert!(laptop.account.state().is_member(&tablet.key().id()));
 }

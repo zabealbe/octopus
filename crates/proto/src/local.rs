@@ -121,7 +121,7 @@ pub fn ask(address: &Path, client: &str, patience: Duration) -> Option<Answer> {
             }
             let outcome = match serde_json::from_str::<ServerFrame>(&read) {
                 Ok(ServerFrame::Response(Response { id: 0, outcome: Outcome::Ok(welcome) })) => {
-                    server = serde_json::from_value::<Welcome>(welcome).ok().map(|welcome| welcome.server);
+                    server = serde_json::from_value::<Welcome>(welcome).ok().map(|welcome| welcome.server.name);
                     continue;
                 }
                 Ok(ServerFrame::Response(Response { id: 1, outcome })) => outcome,

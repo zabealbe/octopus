@@ -3,7 +3,7 @@ use std::path::Path;
 
 use octopus_proto::Error;
 use octopus_proto::account::{Account, AccountId};
-use octopus_proto::device::{DeviceKey, PublicKey};
+use octopus_proto::device::{DeviceId, DeviceKey};
 use octopus_proto::ops::EnvVar;
 use octopus_proto::settings::Settings;
 use octopus_proto::types::{
@@ -61,11 +61,16 @@ CREATE TABLE IF NOT EXISTS browsers (
     place INTEGER NOT NULL,
     PRIMARY KEY (task, panel)
 );
-CREATE TABLE IF NOT EXISTS device (id INTEGER PRIMARY KEY CHECK (id = 0), pkcs8 BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS clients (name TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, seen_at INTEGER);
-CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, log TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS settings (account TEXT PRIMARY KEY, sets TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY CHECK (id = 0), account TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK (id = 0), seeds BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS devices (name TEXT PRIMARY KEY, device TEXT NOT NULL UNIQUE, seen_at INTEGER);
+CREATE TABLE IF NOT EXISTS trusted_accounts (account TEXT PRIMARY KEY, log TEXT NOT NULL, settings TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS own_account (id INTEGER PRIMARY KEY CHECK (id = 0), account TEXT NOT NULL);
+DROP TABLE IF EXISTS trusted;
+DROP TABLE IF EXISTS device;
+DROP TABLE IF EXISTS clients;
+DROP TABLE IF EXISTS accounts;
+DROP TABLE IF EXISTS settings;
+DROP TABLE IF EXISTS owner;
 ";
 
 const DROP_HARNESS_HOOKS: &str = "ALTER TABLE harnesses DROP COLUMN hooks";
@@ -117,16 +122,6 @@ fn select<T, C: FromIterator<T>>(
     row: impl FnMut(&Row) -> rusqlite::Result<T>,
 ) -> Result<C, Error> {
     db.prepare(sql).and_then(|mut statement| statement.query_map(params, row)?.collect()).map_err(Error::internal)
-}
-
-fn put_account(db: &Connection, account: &Account) -> Result<(), Error> {
-    let log = serde_json::to_string(account).map_err(Error::internal)?;
-    db.execute(
-        "INSERT INTO accounts (id, log) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET log = excluded.log",
-        params![account.id().to_string(), log],
-    )
-    .map(drop)
-    .map_err(Error::internal)
 }
 
 /// A task's terminal panel: its agent's, named `agent`, or a shell's.
@@ -281,12 +276,13 @@ impl Store {
     pub fn device_key(&mut self) -> Result<DeviceKey, Error> {
         let tx = self.db.transaction().map_err(Error::internal)?;
         let stored: Option<Vec<u8>> =
-            tx.query_row("SELECT pkcs8 FROM device", [], |row| row.get(0)).optional().map_err(Error::internal)?;
+            tx.query_row("SELECT seeds FROM identity", [], |row| row.get(0)).optional().map_err(Error::internal)?;
         let key = match stored {
-            Some(pkcs8) => DeviceKey::from_pkcs8(&pkcs8).map_err(Error::internal)?,
+            Some(seeds) => DeviceKey::from_seeds(&seeds).map_err(Error::internal)?,
             None => {
                 let key = DeviceKey::generate();
-                tx.execute("INSERT INTO device (id, pkcs8) VALUES (0, ?1)", [key.pkcs8()]).map_err(Error::internal)?;
+                tx.execute("INSERT INTO identity (id, seeds) VALUES (0, ?1)", [key.seeds()])
+                    .map_err(Error::internal)?;
                 key
             }
         };
@@ -294,107 +290,90 @@ impl Store {
         Ok(key)
     }
 
-    /// A name recorded for another device stays its until that device's account is forgotten.
-    pub fn refuse_claim(&self, name: &str, key: &PublicKey) -> Result<(), Error> {
-        let holder: Option<String> = self
-            .db
-            .query_row("SELECT key FROM clients WHERE name = ?1", [name], |row| row.get(0))
-            .optional()
-            .map_err(Error::internal)?;
-        match holder {
-            Some(holder) if holder != key.to_string() => Err(Error::conflict(format!(
-                "the client name {name} belongs to another device; rename this device, or `pairing forget` the other \
-                 one's account"
-            ))),
-            _ => Ok(()),
-        }
-    }
-
     /// Records the name the device gives, keeping when it was last seen.
-    pub fn name_device(&mut self, name: &str, key: &PublicKey) -> Result<(), Error> {
+    pub fn name_device(&mut self, name: &str, key: &DeviceId) -> Result<(), Error> {
         self.db
             .execute(
-                "INSERT INTO clients (name, key) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET name = excluded.name",
+                "INSERT INTO devices (name, device) VALUES (?1, ?2) ON CONFLICT(device) DO UPDATE SET name = excluded.name",
                 params![name, key.to_string()],
             )
             .map(drop)
             .map_err(Error::internal)
     }
 
-    pub fn forget_devices(&mut self, keys: &[PublicKey]) -> Result<(), Error> {
+    pub fn forget_devices(&mut self, keys: &[DeviceId]) -> Result<(), Error> {
         let tx = self.db.transaction().map_err(Error::internal)?;
         for key in keys {
-            tx.execute("DELETE FROM clients WHERE key = ?1", [key.to_string()]).map_err(Error::internal)?;
+            tx.execute("DELETE FROM devices WHERE device = ?1", [key.to_string()]).map_err(Error::internal)?;
         }
         tx.commit().map_err(Error::internal)
     }
 
     /// Each recorded device's name and when one of its connections last opened or closed.
-    pub fn devices(&self) -> Result<HashMap<PublicKey, (String, Option<i64>)>, Error> {
-        select(&self.db, "SELECT key, name, seen_at FROM clients", [], |row| {
-            Ok((wire_column(row, "key")?, (row.get("name")?, row.get("seen_at")?)))
+    pub fn devices(&self) -> Result<HashMap<DeviceId, (String, Option<i64>)>, Error> {
+        select(&self.db, "SELECT device, name, seen_at FROM devices", [], |row| {
+            Ok((wire_column(row, "device")?, (row.get("name")?, row.get("seen_at")?)))
         })
     }
 
-    pub fn device_name(&self, key: &PublicKey) -> Result<Option<String>, Error> {
+    pub fn device_name(&self, key: &DeviceId) -> Result<Option<String>, Error> {
         self.db
-            .query_row("SELECT name FROM clients WHERE key = ?1", [key.to_string()], |row| row.get(0))
+            .query_row("SELECT name FROM devices WHERE device = ?1", [key.to_string()], |row| row.get(0))
             .optional()
             .map_err(Error::internal)
     }
 
-    pub fn client_seen(&self, key: &PublicKey, at: i64) -> Result<(), Error> {
+    pub fn client_seen(&self, key: &DeviceId, at: i64) -> Result<(), Error> {
         self.db
-            .execute("UPDATE clients SET seen_at = ?2 WHERE key = ?1", params![key.to_string(), at])
+            .execute("UPDATE devices SET seen_at = ?2 WHERE device = ?1", params![key.to_string(), at])
             .map(drop)
             .map_err(Error::internal)
     }
 
-    /// Each trusted account's log and its settings, empty for an account no device set any of.
+    /// Each trusted account's log and its settings.
     pub fn accounts(&self) -> Result<Vec<(Account, Settings)>, Error> {
-        let sql = "SELECT log, sets FROM accounts LEFT JOIN settings ON settings.account = accounts.id";
-        let rows: Vec<(String, Option<String>)> = select(&self.db, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let sql = "SELECT log, settings FROM trusted_accounts";
+        let rows: Vec<(String, String)> = select(&self.db, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.iter()
-            .map(|(log, sets)| {
-                let account: Account = serde_json::from_str(log).map_err(Error::internal)?;
-                let settings = match sets {
-                    Some(sets) => serde_json::from_str(sets).map_err(Error::internal)?,
-                    None => Settings::new(account.id()),
-                };
-                Ok((account, settings))
+            .map(|(log, settings)| {
+                let log = serde_json::from_str(log).map_err(Error::internal)?;
+                Ok((log, serde_json::from_str(settings).map_err(Error::internal)?))
             })
             .collect()
     }
 
-    pub fn keep_account(&mut self, account: &Account, settings: &Settings) -> Result<(), Error> {
-        let tx = self.db.transaction().map_err(Error::internal)?;
-        put_account(&tx, account)?;
-        tx.execute(
-            "INSERT INTO settings (account, sets) VALUES (?1, ?2) ON CONFLICT(account) DO UPDATE SET sets = excluded.sets",
-            params![settings.account.to_string(), serde_json::to_string(settings).map_err(Error::internal)?],
-        )
-        .map_err(Error::internal)?;
-        tx.commit().map_err(Error::internal)
+    pub fn keep_account(&self, account: &Account, settings: &Settings) -> Result<(), Error> {
+        let json = |value: Result<String, serde_json::Error>| value.map_err(Error::internal);
+        let (log, settings) = (json(serde_json::to_string(account))?, json(serde_json::to_string(settings))?);
+        self.db
+            .execute(
+                "INSERT INTO trusted_accounts (account, log, settings) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account) DO UPDATE SET log = excluded.log, settings = excluded.settings",
+                params![account.id().to_string(), log, settings],
+            )
+            .map(drop)
+            .map_err(Error::internal)
     }
 
-    pub fn forget_account(&mut self, id: &AccountId) -> Result<(), Error> {
-        let tx = self.db.transaction().map_err(Error::internal)?;
-        tx.execute("DELETE FROM accounts WHERE id = ?1", [id.to_string()]).map_err(Error::internal)?;
-        tx.execute("DELETE FROM settings WHERE account = ?1", [id.to_string()]).map_err(Error::internal)?;
-        tx.commit().map_err(Error::internal)
+    pub fn forget_account(&self, id: &AccountId) -> Result<(), Error> {
+        let sql = "DELETE FROM trusted_accounts WHERE account = ?1";
+        self.db.execute(sql, [id.to_string()]).map(drop).map_err(Error::internal)
     }
 
-    /// The account a client on this machine sent last.
+    /// The account a client on this machine handed over last.
     pub fn owner(&self) -> Result<Option<AccountId>, Error> {
-        let owner: Option<String> =
-            self.db.query_row("SELECT account FROM owner", [], |row| row.get(0)).optional().map_err(Error::internal)?;
+        let owner: Option<String> = self
+            .db
+            .query_row("SELECT account FROM own_account", [], |row| row.get(0))
+            .optional()
+            .map_err(Error::internal)?;
         owner.map(|id| id.parse().map_err(Error::internal)).transpose()
     }
 
     pub fn set_owner(&self, id: &AccountId) -> Result<(), Error> {
         self.db
             .execute(
-                "INSERT INTO owner (id, account) VALUES (0, ?1) ON CONFLICT(id) DO UPDATE SET account = excluded.account",
+                "INSERT INTO own_account (id, account) VALUES (0, ?1) ON CONFLICT(id) DO UPDATE SET account = excluded.account",
                 [id.to_string()],
             )
             .map(drop)

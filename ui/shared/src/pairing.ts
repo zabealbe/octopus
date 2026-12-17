@@ -1,14 +1,14 @@
-import { createResource } from "solid-js";
+import { createEffect, createResource, on } from "solid-js";
 import { backend } from "./backend";
 import type { Offer, PairedAccount, PairedClient } from "./generated";
-import { myKey, serverView } from "./state";
+import { account, serverView } from "./state";
 import { ago } from "./time";
 
 export const grouped = (code: string) => code.match(/.{1,4}/g)?.join(" ") ?? code;
 
 export const inviteCode = (offered: Offer) => new URL(offered.invite).searchParams.get("code") ?? "";
 
-export const isThisClient = (client: PairedClient) => client.key === myKey();
+export const isThisClient = (client: PairedClient) => client.id === account().device;
 
 export const isThisAccount = (account: PairedAccount) => account.devices.some(isThisClient);
 
@@ -20,6 +20,9 @@ export const shortAccount = (id: string) => id.slice(0, 8);
 
 export const accountLabel = (paired: PairedAccount) =>
   isThisAccount(paired) ? "this account" : `account ${shortAccount(paired.account)}`;
+
+export const FORGET_CONFIRM = (name: string) =>
+  `Forget ${name}? Its tasks leave this account's lists and ${name} stops trusting this account; tasks keep running on ${name}.`;
 
 /** `self` is what this client calls itself. */
 export function clientStatus(client: PairedClient, now: number, self = "this client") {
@@ -40,6 +43,13 @@ export function expiry(expiresAt: number, now: number, what: string) {
 export function pairedAccounts(server: string) {
   const reachable = () => serverView(server)?.reachable === true;
   const [accounts, { refetch }] = createResource(() => reachable() && server, backend.serverAccounts);
+  createEffect(
+    on(
+      () => serverView(server)?.accounts_changes,
+      () => refetch(),
+      { defer: true },
+    ),
+  );
   const listed = () => {
     const shown = reachable() && !accounts.error ? accounts() : undefined;
     return shown && firstWhere(shown, isThisAccount);
@@ -52,7 +62,7 @@ export function pairedAccounts(server: string) {
 /** Whether `text` is a link to join an account rather than an invite to pair a server. */
 export const isLink = (text: string) => {
   try {
-    return new URL(text.trim()).searchParams.has("join");
+    return new URL(text.trim()).searchParams.has("link");
   } catch {
     return false;
   }

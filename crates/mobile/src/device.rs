@@ -1,21 +1,34 @@
 //! What the phone's OS keeps and shows for the app.
 
 use anyhow::Context;
+use octopus_client::account::KeyStore;
 use octopus_proto::device::DeviceKey;
 use octopus_shell::microphone::Access;
 use tauri::AppHandle;
 
-/// The key made on the first launch, kept by the OS for this device alone. A launch that makes one, the first or one
+/// The device key, kept by the OS for this device alone.
+pub struct Keys(AppHandle);
+
+impl KeyStore for Keys {
+    fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        os::kept(&self.0)
+    }
+
+    fn keep(&self, seeds: &[u8]) -> anyhow::Result<()> {
+        os::keep(&self.0, seeds).context("keep the device key")
+    }
+}
+
+/// Where the OS keeps the device key, holding one made on the first launch. A launch that makes one, the first or one
 /// after a backup restored the app's files onto another device, runs `before_making` first, so a launch that dies
 /// between the two runs it again.
-pub fn key(app: &AppHandle, before_making: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<DeviceKey> {
-    if let Some(pkcs8) = os::kept(app)? {
-        return DeviceKey::from_pkcs8(&pkcs8).map_err(|error| anyhow::anyhow!("the kept device key: {error}"));
+pub fn keys(app: &AppHandle, before_making: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<Keys> {
+    let keys = Keys(app.clone());
+    if keys.load()?.is_none() {
+        before_making()?;
+        keys.keep(DeviceKey::generate().seeds())?;
     }
-    before_making()?;
-    let key = DeviceKey::generate();
-    os::keep(app, key.pkcs8()).context("keep the new device key")?;
-    Ok(key)
+    Ok(keys)
 }
 
 pub use os::name;
@@ -66,7 +79,7 @@ mod os {
     use security_framework::passwords::{PasswordOptions, generic_password, set_generic_password_options};
     use tauri::AppHandle;
 
-    const ACCOUNT: &str = "device-key";
+    const ACCOUNT: &str = "device-key-2";
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
     fn device_key(app: &AppHandle) -> PasswordOptions {
@@ -75,18 +88,18 @@ mod os {
 
     pub fn kept(app: &AppHandle) -> anyhow::Result<Option<Vec<u8>>> {
         match generic_password(device_key(app)) {
-            Ok(pkcs8) => Ok(Some(pkcs8)),
+            Ok(seeds) => Ok(Some(seeds)),
             Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(error) => Err(anyhow!("read the device key from the Keychain: {error}")),
         }
     }
 
     /// Readable once the phone has been unlocked since it started, and never restored onto another device.
-    pub fn keep(app: &AppHandle, pkcs8: &[u8]) -> anyhow::Result<()> {
+    pub fn keep(app: &AppHandle, seeds: &[u8]) -> anyhow::Result<()> {
         let mut options = device_key(app);
         let protection = Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly);
         options.set_access_control(SecAccessControl::create_with_protection(protection, 0)?);
-        set_generic_password_options(pkcs8, options).context("write the device key to the Keychain")
+        set_generic_password_options(seeds, options).context("write the device key to the Keychain")
     }
 
     pub fn name(_: &AppHandle) -> anyhow::Result<String> {
@@ -192,12 +205,12 @@ mod os {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Kept {
-        pkcs8: Option<String>,
+        seeds: Option<String>,
     }
 
     #[derive(Serialize)]
     struct Keep<'a> {
-        pkcs8: &'a str,
+        seeds: &'a str,
     }
 
     #[derive(Deserialize)]
@@ -243,14 +256,14 @@ mod os {
 
     pub fn kept(app: &AppHandle) -> anyhow::Result<Option<Vec<u8>>> {
         let kept: Kept = run(app, "kept", ()).context("open the sealed device key")?;
-        kept.pkcs8
-            .map(|pkcs8| STANDARD.decode(pkcs8).map_err(|error| anyhow!("the sealed device key: {error}")))
+        kept.seeds
+            .map(|seeds| STANDARD.decode(seeds).map_err(|error| anyhow!("the sealed device key: {error}")))
             .transpose()
     }
 
-    pub fn keep(app: &AppHandle, pkcs8: &[u8]) -> anyhow::Result<()> {
-        let pkcs8 = STANDARD.encode(pkcs8);
-        run::<IgnoredAny>(app, "keep", Keep { pkcs8: &pkcs8 }).context("seal the device key")?;
+    pub fn keep(app: &AppHandle, seeds: &[u8]) -> anyhow::Result<()> {
+        let seeds = STANDARD.encode(seeds);
+        run::<IgnoredAny>(app, "keep", Keep { seeds: &seeds }).context("seal the device key")?;
         Ok(())
     }
 

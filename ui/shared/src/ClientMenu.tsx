@@ -13,6 +13,7 @@ import {
   Item,
   Sep,
 } from "./Menu";
+import { answer, ASKS, asking, link, linkDevice, REMOVE_CONFIRM } from "./linking";
 import { expiry } from "./pairing";
 import { ServerMenu } from "./ServerMenu";
 import {
@@ -75,31 +76,27 @@ function AgentFlagsField(props: { harness: string }) {
   );
 }
 
-export const REMOVE_CONFIRM = (name: string) => `Remove ${name}? It loses every server of this account.`;
 export const LEAVE_CONFIRM = (device: "client" | "phone") =>
-  `Leave this account? This ${device} keeps its servers; the other devices keep theirs.`;
+  `Leave this account? This ${device} loses every server of this account.`;
 
-type AccountMode = "main" | "leave" | { remove: DeviceView } | ShownLink;
+type AccountMode = "main" | "leave" | { removing: DeviceView };
 
-/** What the account section shows in place: its devices, a shown link, or a removal or leave being confirmed. */
+/** What the account section shows in place of its devices' own actions: a removal or a leave being confirmed. */
 export function accountModes() {
   const [mode, setMode] = createSignal<AccountMode>("main");
-  const shownLink = () => {
-    const shown = mode();
-    return typeof shown === "object" && "link" in shown ? shown : null;
-  };
   const removing = () => {
     const shown = mode();
-    return typeof shown === "object" && "remove" in shown ? shown.remove : null;
+    return typeof shown === "object" ? shown.removing : null;
   };
-  return { mode, setMode, shownLink, removing, done: () => setMode("main") };
+  const remove = (device: DeviceView) => setMode({ removing: device });
+  return { mode, setMode, removing, remove, done: () => setMode("main") };
 }
 
 function Account() {
   const now = ticking();
-  const { mode, setMode, shownLink, removing, done } = accountModes();
+  const { mode, setMode, removing, remove, done } = accountModes();
   const copyLink = (shown: ShownLink) => act(copy(shown.link, "the link"));
-  copyOnShortcut(shownLink, copyLink);
+  copyOnShortcut(link, copyLink);
   const Join = () => <Item run={() => showModal("join_account")}>Join an account…</Item>;
   return (
     <>
@@ -123,7 +120,7 @@ function Account() {
               <Show
                 when={device.this}
                 fallback={
-                  <button class="mini" onClick={() => setMode({ remove: device })}>
+                  <button class="mini" onClick={() => remove(device)}>
                     Remove
                   </button>
                 }
@@ -135,12 +132,28 @@ function Account() {
         </For>
         <Show when={removing()}>
           {(device) => (
-            <Confirm act="Remove" run={() => backend.accountRemove(device().key).then(done, report)} cancel={done}>
+            <Confirm act="Remove" run={() => backend.accountRemove(device().id).then(done, report)} cancel={done}>
               {REMOVE_CONFIRM(device().name)}
             </Confirm>
           )}
         </Show>
-        <Show when={shownLink()}>
+        <Show when={asking()}>
+          {(asked) => (
+            <div class="code">
+              <div class="digits">{asked().number}</div>
+              <div class="exp">{ASKS(asked().name)}</div>
+              <div class="row">
+                <button class="btn" onClick={() => answer(false).catch(report)}>
+                  Refuse
+                </button>
+                <button class="btn live" onClick={() => answer(true).catch(report)}>
+                  Let it in
+                </button>
+              </div>
+            </div>
+          )}
+        </Show>
+        <Show when={link()}>
           {(shown) => (
             <>
               <div class="code">
@@ -153,7 +166,7 @@ function Account() {
             </>
           )}
         </Show>
-        <Item run={() => backend.accountLink().then(setMode, report)}>
+        <Item run={() => linkDevice(() => showClientMenu(true))}>
           <span class="glyph">+</span>Link a device…
         </Item>
         <Switch>

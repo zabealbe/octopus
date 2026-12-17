@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::device::PublicKey;
+use crate::device::DeviceId;
 use crate::schema::{Arg, Shape, arg_shape};
 
 macro_rules! id {
@@ -315,7 +315,7 @@ pub enum Listening {
 pub struct LockHolder {
     pub name: String,
     #[ts(type = "string | null")]
-    pub key: Option<PublicKey>,
+    pub device: Option<DeviceId>,
 }
 
 impl Panel {

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use octopus_proto::device::PublicKey;
+use octopus_proto::device::DeviceId;
 use octopus_proto::term::{Piece, Screen};
 use octopus_proto::types::TaskId;
 use tokio::sync::{broadcast, oneshot};
@@ -39,7 +39,7 @@ pub(super) struct Term {
     pieces: broadcast::Sender<Piece>,
     line: String,
     in_escape: bool,
-    streams_per_viewer: HashMap<PublicKey, usize>,
+    streams_per_viewer: HashMap<DeviceId, usize>,
     /// Held through each recording played on the terminal, so no two interleave.
     pub stage: Arc<tokio::sync::Mutex<()>>,
 }
@@ -89,13 +89,13 @@ impl Term {
         let _nobody_attached = self.pieces.send(self.screen(cols, rows));
     }
 
-    pub(super) fn attach(&mut self, viewer: PublicKey, cols: u16, rows: u16) -> (Piece, broadcast::Receiver<Piece>) {
+    pub(super) fn attach(&mut self, viewer: DeviceId, cols: u16, rows: u16) -> (Piece, broadcast::Receiver<Piece>) {
         *self.streams_per_viewer.entry(viewer).or_default() += 1;
         (self.screen(cols, rows), self.pieces.subscribe())
     }
 
     /// Resolves to whether `viewer` still shows the terminal on another stream.
-    pub(super) fn detach(&mut self, viewer: PublicKey) -> bool {
+    pub(super) fn detach(&mut self, viewer: DeviceId) -> bool {
         let Some(count) = self.streams_per_viewer.get_mut(&viewer) else { return false };
         *count -= 1;
         let still = *count > 0;

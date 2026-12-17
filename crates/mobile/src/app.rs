@@ -35,10 +35,11 @@ pub fn run() {
             browser::phone_browser_find,
             browser::phone_browser_forget,
             client_menu::phone_named,
-            client_menu::phone_invite_key,
-            client_menu::phone_link_account,
+            client_menu::phone_invite_id,
             client_menu::phone_pair,
-            client_menu::phone_join,
+            client_menu::phone_link,
+            client_menu::phone_ask,
+            client_menu::phone_unname,
             device::phone_insets,
             device::phone_settings,
             device::phone_back_pops,
@@ -55,12 +56,12 @@ pub fn run() {
             let handle = app.handle();
             paste::clear(handle)?;
             let dir = app.path().app_config_dir()?.join(CONFIG_DIR);
-            let key = device::key(handle, || start_unpaired(&dir))?;
+            let keys = device::keys(handle, || start_unpaired(&dir))?;
             let config = Config::at(dir);
             let (phone, name) = Phone::load(config.clone(), || device::name(handle))?;
             let asking = handle.clone();
             let client = Client {
-                me: Identity::open(name, key, &config)?,
+                me: Identity::open(name, Box::new(keys), &config)?,
                 servers: Servers::load(&config)?,
                 config,
                 microphone_access: Box::new(move || device::microphone(&asking)),

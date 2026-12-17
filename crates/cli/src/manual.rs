@@ -51,7 +51,8 @@ pub enum ServerVerb {
         #[arg(long)]
         name: String,
     },
-    /// Drop a server from this account's list on every device; the server keeps trusting the account.
+    /// Remove a server from this account, so every device stops using it, and tell the server to stop trusting the
+    /// account; a server that is offline is told once a device of the account reaches it.
     Forget {
         #[arg(long, help = SERVER_HELP)]
         server: String,
@@ -74,7 +75,12 @@ impl ServerVerb {
                 print(&Servers::remember(&Config::user()?, KnownServer { name, address: Address::Local { socket } })?)
             }
             Self::Rename { server, name } => synced(|config, me| servers::rename(config, me, &server, &name)).await,
-            Self::Forget { server } => synced(|config, me| servers::forget(config, me, &server)).await,
+            Self::Forget { server } => {
+                let config = Config::user()?;
+                let me = Identity::load(&config)?;
+                servers::forget(&config, &me, &server).await?;
+                account::sync_everywhere(&config, &me).await
+            }
         }
     }
 }
@@ -95,10 +101,10 @@ async fn serve(run: ServerRun) -> anyhow::Result<()> {
     let server = octopus_server::Server::open(&name, &store, &worktrees, &host, relay.clone(), microphone, &files)
         .map_err(|error| anyhow!("{error}"))?;
     let endpoint = remote::listen(udp, relay.clone(), server.device()).await?;
-    let key = server.device().public();
+    let id = server.device().id();
     let bound: Vec<String> = endpoint.bound_sockets().iter().map(ToString::to_string).collect();
     eprintln!(
-        "octopus server {name} listening on {}, and as {key} on UDP {} and {relay}",
+        "octopus server {name} listening on {}, and as {id} on UDP {} and {relay}",
         socket.display(),
         bound.join(", ")
     );
@@ -116,7 +122,7 @@ async fn serve(run: ServerRun) -> anyhow::Result<()> {
 /// Points stdout and stderr at the end of `log`, as a service manager would.
 fn append_output(log: &std::path::Path) -> anyhow::Result<()> {
     let directory = log.parent().expect("a log sits in a directory");
-    std::fs::create_dir_all(directory).with_context(|| format!("create {}", directory.display()))?;
+    servers::private_dir(directory).with_context(|| format!("create {}", directory.display()))?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

@@ -1,46 +1,62 @@
 //! One connection from this client to one server, over the local socket or iroh with the same protocol on both.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow};
-use octopus_proto::account::Change;
-use octopus_proto::device::DeviceKey;
-use octopus_proto::ops::{AccountSync, Hosted, SessionHello, SessionPing};
+use anyhow::{Context, anyhow, bail};
+use octopus_proto::account::{Account, AccountId, Change, Holds, Signed, as_name};
+use octopus_proto::device::{DeviceId, DeviceKey};
+use octopus_proto::ops::{AccountSync, Hosted, PairingTrust, SessionHello, SessionPing, Welcome};
+use octopus_proto::pairing::Reach;
 use octopus_proto::remote::{self, Connection as RemoteConnection, Dialer};
+use octopus_proto::settings::Settings;
 use octopus_proto::types::{LockHolder, ReadDir, Stream, TaskId};
-use octopus_proto::{Error, FileSize, Op, Outcome, Push, Request, ServerFrame, StreamHeader, line, local, lock};
+use octopus_proto::{
+    Error, FRAME_BYTES, FileSize, Op, Outcome, Push, Request, ServerFrame, StreamHeader, line, local, lock,
+};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::Task;
 use crate::account::Book;
 use crate::servers::Address;
 
+/// How long a server has from the dial to the end of the account sync.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(60);
 const PUSH_BACKLOG: usize = 4096;
 const HEARTBEAT: Duration = Duration::from_secs(2);
 /// A server that has sent nothing for that long after a ping is treated as gone, so the client reconnects.
 const HEARTBEAT_PATIENCE: Duration = Duration::from_secs(5);
 
-/// This client as servers know it: its name, the key it pairs with, its account, and the iroh endpoint new dials go
-/// out from, bound on the first dial after each `forget_dialer`.
+/// This client as servers know it: its name, its key and account, the servers on this machine it registered each
+/// account with, and the iroh endpoint new dials go out from, bound on the first dial after each `forget_dialer`.
 pub struct Identity {
     name: Mutex<String>,
-    pub key: DeviceKey,
     pub account: Book,
+    hosted: Mutex<HashSet<(DeviceId, AccountId)>>,
     dialer: tokio::sync::Mutex<Option<Dialer>>,
 }
 
 impl Identity {
-    /// Names this device in its account under `name` when the account names it otherwise.
-    pub fn new(name: String, key: DeviceKey, account: Book) -> anyhow::Result<Self> {
-        let me = Self { name: Mutex::new(String::new()), key, account, dialer: tokio::sync::Mutex::default() };
-        me.rename(name)?;
+    /// Names this device in its account under `name`, cut to what a name holds, when the account names it otherwise.
+    pub fn new(name: String, account: Book) -> anyhow::Result<Self> {
+        let me = Self {
+            name: Mutex::new(String::new()),
+            account,
+            hosted: Mutex::default(),
+            dialer: tokio::sync::Mutex::default(),
+        };
+        me.rename(as_name(&name))?;
         Ok(me)
+    }
+
+    /// The key this device proves itself with, which changes when it leaves, starts over or joins.
+    pub fn key(&self) -> Arc<DeviceKey> {
+        self.account.key()
     }
 
     pub fn name(&self) -> String {
@@ -50,38 +66,51 @@ impl Identity {
     /// Names this client on every connection and pairing it opens from now on, and in its account.
     pub fn rename(&self, name: String) -> anyhow::Result<()> {
         let state = self.account.state();
-        let named = state.members.iter().find(|member| member.key == self.key.public());
-        if named.is_some_and(|member| member.name != name) {
-            self.account.append(&self.key, Change::Name { name: name.clone() })?;
+        if state.member(&self.key().id()).is_some_and(|member| member.name != name) {
+            self.account.append(Change::Name { name: name.clone() })?;
         }
         *lock(&self.name) = name;
         Ok(())
     }
 
-    /// Whether this device's account still holds it.
-    pub fn in_account(&self) -> bool {
-        self.account.state().is_member(&self.key.public())
+    /// Becomes `key` in `account`, under this client's name.
+    pub fn become_device(&self, key: DeviceKey, account: Account, settings: Settings) -> anyhow::Result<()> {
+        self.account.switch(key, account, settings)?;
+        self.rename(self.name())
     }
 
-    /// Lists the server on this machine in the account, as this device's, unless it is listed so already under
-    /// whatever name the account gives it.
-    fn host(&self, server: &Hosted) -> anyhow::Result<()> {
-        let listed = self.account.state().servers.into_iter().any(|listed| {
-            listed.key == server.key && listed.relay == server.relay && listed.host == Some(self.key.public())
-        });
-        if !listed && self.in_account() {
-            let (relay, name) = (server.relay.clone(), server.name.clone());
-            let change = Change::ListServer { server: server.key, relay, name, host: Some(self.key.public()) };
-            self.account.append(&self.key, change)?;
+    /// Whether this device's account still holds it.
+    pub fn in_account(&self) -> bool {
+        self.account.state().is_member(&self.key().id())
+    }
+
+    /// Lists the server on this machine in the account, as this device's, unless it is listed so already, and registers
+    /// the account with it, once per server and account while this client runs; a name another device gave it stays.
+    async fn host(&self, control: &Control, server: &Hosted) -> anyhow::Result<()> {
+        let registered = (server.id, self.account.account().id());
+        if !self.in_account() || lock(&self.hosted).contains(&registered) {
+            return Ok(());
         }
+        let Hosted { id, endpoint, relay, name } = server.clone();
+        let host = Some(self.key().id());
+        let listed = self.account.state().servers.into_iter().find(|listed| listed.id == id);
+        let current = listed
+            .as_ref()
+            .is_some_and(|listed| (listed.endpoint, listed.host) == (endpoint, host) && listed.relay == relay);
+        if !current {
+            let name = listed.map_or_else(|| as_name(&name), |listed| listed.name);
+            self.account.append(Change::ListServer { server: id, endpoint, relay, name, host })?;
+        }
+        control.call(&PairingTrust { account: self.account.account() }).await?;
+        lock(&self.hosted).insert(registered);
         Ok(())
     }
 
     /// Whether this client holds the lock `holder` holds on the server at `address`: a server it is paired with
     /// knows it by its key, and the server on its local socket by its name.
     pub fn holds(&self, holder: &LockHolder, address: &Address) -> bool {
-        match (&holder.key, address) {
-            (Some(key), _) => *key == self.key.public(),
+        match (&holder.device, address) {
+            (Some(device), _) => *device == self.key().id(),
             (None, Address::Local { .. }) => holder.name == self.name(),
             (None, Address::Remote { .. }) => false,
         }
@@ -151,9 +180,24 @@ impl Link {
             Self::Local(_) | Self::Demo(_) => Box::new(|| 0),
         }
     }
+
+    /// Whether the server closed the link because this device is in no account it trusts.
+    fn closed_unpaired(&self) -> bool {
+        matches!(self, Self::Remote { connection, .. } if remote::closed_unpaired(connection))
+    }
 }
 
 type Heard = Box<dyn Fn() -> u64 + Send + Sync>;
+
+/// A connection that said hello, beside the server's answer.
+struct Greeted {
+    link: Link,
+    client: String,
+    control: Arc<Control>,
+    pushes: broadcast::Sender<Push>,
+    reader: Task,
+    welcomed: Result<Welcome, CallError>,
+}
 
 struct Control {
     write: tokio::sync::Mutex<WriteHalf<DataStream>>,
@@ -218,27 +262,46 @@ impl Control {
     }
 }
 
-/// Sends the account and the accounts this device left, and keeps what the server merged; the server on this
-/// machine is listed in the account as this device's, which takes a second round.
-async fn sync(control: &Control, me: &Identity, local: bool) -> anyhow::Result<Hosted> {
-    let server = round(control, me).await?;
-    if local {
-        let before = me.account.account();
-        me.host(&server)?;
-        if me.account.account() != before {
-            round(control, me).await?;
-        }
+/// Trades what this device and the server each lack of the account, while the device is in it. The server on this
+/// machine lets this client in unpaired, so one that does not trust the account has nothing to trade.
+async fn sync(control: &Control, me: &Identity, local: bool) -> anyhow::Result<()> {
+    if !me.in_account() {
+        return Ok(());
     }
-    Ok(server)
+    match trade(control, me).await {
+        Err(CallError::Server(Error::Unpaired)) if local => Ok(()),
+        done => Ok(done?),
+    }
 }
 
-/// One `account.sync`: sends what this device keeps and keeps what the server merged.
-async fn round(control: &Control, me: &Identity) -> anyhow::Result<Hosted> {
-    let kept = me.account.kept();
-    let settings = me.account.settings();
-    let synced = control.call(&AccountSync { account: kept.account, former: kept.former, settings }).await?;
-    me.account.absorb(&synced.account, &synced.settings)?;
-    Ok(synced.server)
+/// Sends the server what it lacks of the account and its settings, then takes, in the order the server sends them,
+/// the parts it holds beyond them. Sending comes first, so nothing a server holds keeps a removal from reaching it.
+async fn trade(control: &Control, me: &Identity) -> Result<(), CallError> {
+    let (account, settings) = (me.account.account(), me.account.settings());
+    let id = account.id();
+    let ask = async |holds: Holds| {
+        control.call(&AccountSync { account: id, holds, entries: Vec::new(), settings: Settings::new(id) }).await
+    };
+    let holds = Holds { entries: account.ids(), sets: settings.hashes() };
+    let mut synced = ask(holds.clone()).await?;
+    let (lacked, unset) = (account.since(&synced.holds.entries), settings.since(&synced.holds.sets));
+    if !lacked.is_empty() || !unset.sets.is_empty() {
+        control.call(&AccountSync { account: id, holds, entries: lacked, settings: unset }).await?;
+    }
+    // What this device leaves out of its copy, the server would send again, so each part it sent counts as held.
+    let (mut heard, mut heard_sets) = (HashSet::new(), HashSet::new());
+    loop {
+        me.account.absorb(id, &synced.entries, &synced.settings)?;
+        let before = (heard.len(), heard_sets.len());
+        heard.extend(synced.entries.iter().map(Signed::id));
+        heard_sets.extend(synced.settings.hashes());
+        if !synced.more || before == (heard.len(), heard_sets.len()) {
+            return Ok(());
+        }
+        let entries = me.account.account().ids().into_iter().chain(heard.iter().copied()).collect();
+        let sets = me.account.settings().hashes().into_iter().chain(heard_sets.iter().copied()).collect();
+        synced = ask(Holds { entries, sets }).await?;
+    }
 }
 
 /// Data streams already open outlive it while its endpoint stays `Identity`'s or another connection's.
@@ -253,6 +316,9 @@ pub struct Connection {
     _heartbeat: Task,
 }
 
+/// A connected server, beside the name this client reaches it by.
+pub type Reached = (String, Arc<Connection>);
+
 /// Pings until the server stops answering, recording each round trip.
 async fn heartbeat(control: Weak<Control>) {
     let mut ticks = tokio::time::interval(HEARTBEAT);
@@ -266,13 +332,18 @@ async fn heartbeat(control: Weak<Control>) {
 }
 
 async fn read_frames(read: impl AsyncRead + Unpin, control: Weak<Control>, pushes: broadcast::Sender<Push>) {
-    let mut lines = BufReader::new(read).lines();
+    let mut lines = BufReader::new(read);
+    let mut frame = String::new();
     let reason = loop {
-        let frame = match lines.next_line().await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break "the server closed the connection".to_string(),
+        frame.clear();
+        match (&mut lines).take(FRAME_BYTES).read_line(&mut frame).await {
+            Ok(_) if frame.ends_with('\n') => {}
+            Ok(read) if read as u64 == FRAME_BYTES => {
+                break format!("the server sent over {FRAME_BYTES} bytes at once");
+            }
+            Ok(_) => break "the server closed the connection".to_string(),
             Err(error) => break format!("reading from the server failed: {:#}", anyhow::Error::from(error)),
-        };
+        }
         let Some(control) = control.upgrade() else { return };
         match serde_json::from_str::<ServerFrame>(&frame) {
             Ok(ServerFrame::Response(response)) => {
@@ -292,16 +363,25 @@ async fn read_frames(read: impl AsyncRead + Unpin, control: Weak<Control>, pushe
 }
 
 impl Connection {
-    /// Opens the control stream and says hello. Over iroh, only the holder of the key `address` pins answers.
+    /// Opens the control stream, says hello and trades accounts, within `CONNECT_PATIENCE`. Over iroh, only the holder
+    /// of the key `address` pins answers.
     pub async fn connect(address: &Address, me: &Identity) -> anyhow::Result<Self> {
+        tokio::time::timeout(CONNECT_PATIENCE, Self::open_to(address, me))
+            .await
+            .map_err(|_| anyhow!("{address} did not finish connecting within {CONNECT_PATIENCE:?}"))?
+    }
+
+    /// Dials `address` and says hello, taking the removal a server answers with when it put this device out.
+    async fn greet(address: &Address, me: &Identity) -> anyhow::Result<Greeted> {
         let link = match address {
             Address::Local { socket } => Link::Local(socket.clone()),
-            Address::Remote { key, relay } if let Some(computer) = crate::demo::reaches(key, relay) => {
-                Link::Demo(crate::demo::Line::dial(computer, me.key.public()))
+            Address::Remote { id, relay, .. } if let Some(computer) = crate::demo::reaches(id, relay) => {
+                Link::Demo(crate::demo::Line::dial(computer, me))
             }
-            Address::Remote { key, relay } => {
+            Address::Remote { id, endpoint, relay } => {
                 let dialer = me.dialer().await?;
-                let connection = dialer.connect(&me.key, *key, relay).await?;
+                let reach = Reach { server: *id, endpoint: *endpoint, relay: relay.clone() };
+                let connection = dialer.connect(&me.key(), &reach).await?;
                 Link::Remote { connection, _dialer: dialer }
             }
         };
@@ -319,22 +399,72 @@ impl Connection {
         let (pushes, _) = broadcast::channel(PUSH_BACKLOG);
         let reader = Task(tokio::spawn(read_frames(read, Arc::downgrade(&control), pushes.clone())));
         let client = me.name();
-        let hello = SessionHello { client: client.clone() };
-        control.call(&hello).await.map_err(|error| anyhow!("{address}: {error:#}"))?;
+        let welcomed = control.call(&SessionHello { client: client.clone() }).await;
+        if let Err(CallError::Server(Error::Removed { account, admissions, removal })) = &welcomed {
+            me.account.take_removal(*account, admissions, removal)?;
+        }
+        Ok(Greeted { link, client, control, pushes, reader, welcomed })
+    }
+
+    async fn open_to(address: &Address, me: &Identity) -> anyhow::Result<Self> {
+        let Greeted { link, client, control, pushes, reader, welcomed } = Self::greet(address, me).await?;
+        let welcome = welcomed.map_err(|error| anyhow!("{address}: {error:#}"))?;
         let local = matches!(address, Address::Local { .. });
-        let server = sync(&control, me, local).await.map_err(|error| anyhow!("{address}: {error:#}"))?;
+        let server = welcome.server;
+        if let Address::Remote { id, .. } = address
+            && *id != server.id
+        {
+            bail!("{address} calls itself {}", server.id);
+        }
+        let registered = async {
+            if local {
+                me.host(&control, &server).await?;
+            }
+            sync(&control, me, local).await
+        };
+        registered.await.map_err(|error| anyhow!("{address}: {error:#}"))?;
         let heartbeat = Task(tokio::spawn(heartbeat(Arc::downgrade(&control))));
         Ok(Self { link, client, local, server, control, pushes, _reader: reader, _heartbeat: heartbeat })
     }
 
-    /// The server as it names itself, with its key and relay.
+    /// Tells the server at `address` what the account holds, resolving once the server no longer trusts the account:
+    /// it took the account's `forget server` for it, it answers unpaired, or it put this device out. A server that has
+    /// not finished within `CONNECT_PATIENCE` is told another time.
+    pub async fn sever(address: &Address, me: &Identity) -> anyhow::Result<()> {
+        let severing = async {
+            let Greeted { link, control, reader: _reader, welcomed, .. } = Self::greet(address, me).await?;
+            let told = match welcomed {
+                Ok(_) => trade(&control, me).await,
+                Err(error) => Err(error),
+            };
+            match told {
+                Ok(()) | Err(CallError::Server(Error::Unpaired | Error::Removed { .. })) => Ok(()),
+                Err(_) if link.closed_unpaired() => Ok(()),
+                Err(error) => Err(anyhow!("{address}: {error:#}")),
+            }
+        };
+        tokio::time::timeout(CONNECT_PATIENCE, severing)
+            .await
+            .map_err(|_| anyhow!("{address} did not answer within {CONNECT_PATIENCE:?}"))?
+    }
+
+    /// The server as it names itself, with its id and where it is dialled.
     pub fn server(&self) -> &Hosted {
         &self.server
     }
 
-    /// Merges this device's account with the server's log of it, both ways.
+    /// Merges this device's account with the server's copy of it, both ways.
     pub async fn sync_account(&self, me: &Identity) -> anyhow::Result<()> {
-        sync(&self.control, me, self.local).await.map(drop)
+        sync(&self.control, me, self.local).await
+    }
+
+    /// Sends the server what it lacks of the account, as `sync_account` does, even once this device removed itself: a
+    /// server that then closes the connection as unpaired took the removal.
+    pub async fn deliver(&self, me: &Identity) -> anyhow::Result<()> {
+        match trade(&self.control, me).await {
+            Err(_) if self.link.closed_unpaired() => Ok(()),
+            told => Ok(told?),
+        }
     }
 
     pub fn pushes(&self) -> broadcast::Receiver<Push> {
@@ -348,6 +478,11 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.control.closed.borrow().is_some()
+    }
+
+    /// Whether the server closed the connection because this device is in no account it trusts.
+    pub fn closed_unpaired(&self) -> bool {
+        self.link.closed_unpaired()
     }
 
     /// The round trip of the newest heartbeat.

@@ -358,23 +358,27 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           no-cache: true
-      - name: Check every asset arrived, and install the tauri CLI and minisign before any secret is in reach
+      - name: Check every asset arrived, and install the tauri CLI, octopus-release and minisign before any secret is in reach
         run: |
           (cd dist && ls -- "$DMG" "$APP_ARCHIVE" "$LINUX_APP" "$ARM_LINUX_APP" "$APK" "$CLI_X86_64" "$CLI_AARCH64" >/dev/null)
           bun install --cwd source/ui --frozen-lockfile
+          cargo build --release --locked --manifest-path source/Cargo.toml -p octopus-release --target-dir "$RUNNER_TEMP/tools"
           sudo apt-get update
           sudo apt-get install -y minisign
       - name: Sign the app updates for this version
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATE_SIGNING_SEED: ${{ secrets.UPDATE_SIGNING_SEED }}
         run: |
           mkdir "$SIGNATURES"
           for update in "$APP_ARCHIVE" "$LINUX_APP" "$ARM_LINUX_APP"; do
             source/ui/node_modules/.bin/tauri signer sign --app-version "$VERSION" "dist/$update" >/dev/null
             mv "dist/$update.sig" "$SIGNATURES/"
+            "$RUNNER_TEMP/tools/release/octopus-release" sign "$VERSION" "dist/$update" \
+              <<<"$UPDATE_SIGNING_SEED" >"$SIGNATURES/$update.ml-dsa-65"
           done
-      - name: Check each signature against the public key the app ships, then write the updater's latest.json
+      - name: Check each signature against the public keys the app ships, then write the updater's latest.json
         env:
           NOTES: ${{ needs.version.outputs.notes }}
         run: |
@@ -382,10 +386,12 @@ jobs:
           for update in "$APP_ARCHIVE" "$LINUX_APP" "$ARM_LINUX_APP"; do
             base64 --decode <"$SIGNATURES/$update.sig" >"$SIGNATURES/$update.minisig"
             minisign -V -q -p "$RUNNER_TEMP/updater.pub" -m "dist/$update" -x "$SIGNATURES/$update.minisig"
+            "$RUNNER_TEMP/tools/release/octopus-release" verify "$VERSION" "dist/$update" "$(<"$SIGNATURES/$update.ml-dsa-65")"
           done
           platform() {
             jq -n --arg platform "$1" --arg url "$ASSETS/$2" --rawfile signature "$SIGNATURES/$2.sig" \
-              '{($platform): {url: $url, signature: $signature}}'
+              --arg ml_dsa_65 "$(<"$SIGNATURES/$2.ml-dsa-65")" \
+              '{($platform): {url: $url, signature: $signature, ml_dsa_65: $ml_dsa_65}}'
           }
           {
             platform darwin-aarch64 "$APP_ARCHIVE"

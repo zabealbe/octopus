@@ -367,13 +367,6 @@ List the accounts this server trusts and their devices.
 
 - `--server <server>`: The paired server's name.
 
-## `octopus pairing forget`
-
-Stop trusting an account, closing its devices' connections and freeing their locks; it pairs again only with a new invite.
-
-- `--server <server>`: The paired server's name.
-- `--account <account>`: The account's id.
-
 ## `octopus pairing accept`
 
 Pair with a server on another machine using the invite its `pairing offer` showed, and list it under its name.
@@ -415,7 +408,7 @@ Call a server by another name on every device of this account; the server is not
 
 ## `octopus server forget`
 
-Drop a server from this account's list on every device; the server keeps trusting the account.
+Remove a server from this account, so every device stops using it, and tell the server to stop trusting the account; a server that is offline is told once a device of the account reaches it.
 
 - `--server <server>`: The paired server's name.
 
@@ -425,15 +418,15 @@ Show this device's account: its id, its devices and the servers it lists.
 
 ## `octopus account link`
 
-Make a link another device joins this account with, held by the named server for 10 minutes.
+Make a link another device joins this account with, then wait for that device and ask here, in the terminal, whether to let it in. The named server holds the link for 10 minutes.
 
 - `--server <server>`: The paired server's name.
 
 ## `octopus account join`
 
-Join the account a link names, bringing this device's servers along.
+Join the account of the device that made a link, as a new device, once that device lets this one in. This device must be its account's one device, or removed from it.
 
-- `--link <link>`: The link `account link` printed: octopus://<server key>?join=…&account=…&invite=…&relay=….
+- `--link <link>`: The link `account link` printed: octopus://<server id>?link=…&account=…&at=…&relay=….
 
 ## `octopus account remove`
 
@@ -443,11 +436,11 @@ Remove another device from this account; it loses every server of the account.
 
 ## `octopus account leave`
 
-Leave this account for a fresh one of this device's own, keeping its servers.
+Leave this account and start over as a new device in a fresh account of its own, with no servers.
 
 ## `octopus account start-over`
 
-Start a fresh account with no servers, as a device its account removed does.
+Start over as a new device in a fresh account with no servers, as a device its account removed does.
 
 ## `octopus skill install`
 

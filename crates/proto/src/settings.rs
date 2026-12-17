@@ -7,11 +7,13 @@ use std::mem::{Discriminant, discriminant};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::account::{self, AccountId, MAX_CLOCK_AHEAD_MS, Signature};
-use crate::device::{DeviceKey, PublicKey};
+use crate::account::{self, AccountId, Digest, MAX_CLOCK_AHEAD_MS};
+use crate::device::{DeviceId, DeviceKey, Signature};
 use crate::schema::{Shape, arg_shape};
 
 const SET_LABEL: &[u8] = b"octopus account setting";
+/// The longest value of one setting, as JSON.
+const SETTING_BYTES: usize = 64 << 10;
 
 /// A harness's agent flags as the user typed them, shell words that split into the args each focus sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -47,6 +49,12 @@ pub enum Setting {
     AgentFlags(BTreeMap<String, AgentFlags>),
 }
 
+impl Setting {
+    fn bytes(&self) -> usize {
+        serde_json::to_vec(self).expect("a setting serializes").len()
+    }
+}
+
 /// The settings as they read: each the newest value set, else empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 pub struct Current {
@@ -67,16 +75,20 @@ pub struct Set {
 #[serde(deny_unknown_fields)]
 pub struct SignedSet {
     pub set: Set,
-    pub by: PublicKey,
+    pub by: DeviceId,
     pub signature: Signature,
 }
 
 impl SignedSet {
+    fn hash(&self) -> Digest {
+        Digest::of(&[&serde_json::to_vec(self).expect("a setting serializes")])
+    }
+
     fn kind(&self) -> Discriminant<Setting> {
         discriminant(&self.set.setting)
     }
 
-    /// Where it falls among values of its setting: by its time, then its device's key.
+    /// Where it falls among values of its setting: by its time, then its device's id.
     fn order(&self) -> (i64, [u8; 32]) {
         (self.set.at, *self.by.as_bytes())
     }
@@ -98,10 +110,14 @@ impl Settings {
     }
 
     /// Sets `setting` as `key`'s, later than every value of it these settings hold.
-    pub fn set(&mut self, key: &DeviceKey, setting: Setting) {
+    pub fn set(&mut self, key: &DeviceKey, setting: Setting) -> Result<(), String> {
+        if setting.bytes() > SETTING_BYTES {
+            return Err(format!("a setting is at most {SETTING_BYTES} bytes"));
+        }
         let kind = discriminant(&setting);
         let latest = self.sets.iter().filter(|held| held.kind() == kind).map(|held| held.set.at + 1).max();
         self.sign(key, crate::now().max(latest.unwrap_or(i64::MIN)), setting);
+        Ok(())
     }
 
     /// Sets `setting` as `key`'s, older than every value set on any device: a value the device kept before its
@@ -112,8 +128,19 @@ impl Settings {
 
     fn sign(&mut self, key: &DeviceKey, at: i64, setting: Setting) {
         let set = Set { at, setting };
-        let signature = Signature(key.secret().sign(&claim(self.account, &set)));
-        self.keep(SignedSet { set, by: key.public(), signature });
+        let signature = key.sign(&claim(self.account, &set));
+        self.keep(SignedSet { set, by: key.id(), signature });
+    }
+
+    /// What tells another holder which values these settings hold.
+    pub fn hashes(&self) -> Vec<Digest> {
+        self.sets.iter().map(SignedSet::hash).collect()
+    }
+
+    /// These settings with only the values a holder of `hashes` lacks.
+    pub fn since(&self, hashes: &[Digest]) -> Self {
+        let sets = self.sets.iter().filter(|held| !hashes.contains(&held.hash())).cloned().collect();
+        Self { account: self.account, sets }
     }
 
     /// Takes every value of `other` newer than the one its device holds here, once each is signed by its device and
@@ -139,11 +166,13 @@ impl Settings {
                     theirs.by
                 ));
             }
-            theirs
-                .by
-                .endpoint()
-                .verify(&claim(self.account, &theirs.set), &theirs.signature.0)
-                .map_err(|_| format!("a setting is not signed by {}", theirs.by))?;
+            if theirs.set.setting.bytes() > SETTING_BYTES {
+                return Err(format!("a setting by {} is over {SETTING_BYTES} bytes", theirs.by));
+            }
+            let Some(member) = members.member(&theirs.by) else { continue };
+            if !member.keys.verify(&claim(self.account, &theirs.set), &theirs.signature) {
+                return Err(format!("a setting is not signed by {}", theirs.by));
+            }
             merged.keep(theirs.clone());
         }
         merged.retain_members(members);
@@ -191,15 +220,6 @@ impl Settings {
         }
         current
     }
-
-    /// Sets, as `key`'s, each setting these settings hold and `next` lacks.
-    pub fn carry_into(&self, next: &mut Settings, key: &DeviceKey) {
-        for setting in self.newest() {
-            if !next.sets.iter().any(|held| held.kind() == discriminant(setting)) {
-                next.set(key, setting.clone());
-            }
-        }
-    }
 }
 
 fn claim(account: AccountId, set: &Set) -> Vec<u8> {
@@ -229,14 +249,16 @@ mod tests {
     fn the_newest_value_stands_whole_and_a_forged_or_former_members_value_does_not() {
         let (laptop, phone) = (DeviceKey::generate(), DeviceKey::generate());
         let mut account = Account::first(laptop.public());
-        let (invite, secret, _) = account.invite(&laptop);
-        account.entries.push(Account::join(account.id(), invite, &secret, &phone, "phone".into()));
+        let consent = account::consent(account.id(), &phone, "phone");
+        account
+            .append(&laptop, Change::Admit { device: phone.public().clone(), name: "phone".into(), consent })
+            .expect("append");
         let members = account.state();
         let (mut on_laptop, mut on_phone) = (Settings::new(account.id()), Settings::new(account.id()));
-        on_laptop.set(&laptop, order(&["acme", "willow"]));
-        on_laptop.set(&laptop, Setting::Collapsed(vec!["acme".into()]));
+        on_laptop.set(&laptop, order(&["acme", "willow"])).expect("set");
+        on_laptop.set(&laptop, Setting::Collapsed(vec!["acme".into()])).expect("set");
         on_phone.merge(&on_laptop, &members).expect("merge");
-        on_phone.set(&phone, order(&["willow", "acme"]));
+        on_phone.set(&phone, order(&["willow", "acme"])).expect("set");
         assert_eq!(on_laptop.merge(&on_phone, &members), Ok(true));
         assert_eq!(on_laptop.current(), on_phone.current());
         assert_eq!(on_laptop.current().section_order, ["willow", "acme"], "the phone set it later");
@@ -246,23 +268,8 @@ mod tests {
         forged.sets[0].set.setting = order(&["forged"]);
         assert!(on_laptop.merge(&forged, &members).expect_err("forged").contains("not signed by"));
 
-        account.append(&laptop, Change::Remove { device: phone.public() });
+        account.append(&laptop, Change::Remove { device: phone.id() }).expect("append");
         on_laptop.merge(&on_phone, &account.state()).expect("merge");
         assert_eq!(on_laptop.current().section_order, ["acme", "willow"], "the removed phone's order is gone");
-    }
-
-    #[test]
-    fn a_device_moving_accounts_brings_only_what_the_next_account_lacks() {
-        let laptop = DeviceKey::generate();
-        let mut left = Settings::new(Account::first(laptop.public()).id());
-        left.set(&laptop, order(&["acme"]));
-        left.set(&laptop, Setting::Collapsed(vec!["acme".into()]));
-        let mut next = Settings::new(Account::fresh(laptop.public()).id());
-        next.set(&laptop, order(&["willow"]));
-        left.carry_into(&mut next, &laptop);
-        assert_eq!(
-            next.current(),
-            Current { section_order: vec!["willow".into()], collapsed: vec!["acme".into()], ..Current::default() }
-        );
     }
 }

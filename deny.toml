@@ -1,0 +1,9 @@
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

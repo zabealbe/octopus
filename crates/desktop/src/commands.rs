@@ -75,7 +75,7 @@ pub(crate) enum Outside {
 /// Acts on an entry of a task's directory through this machine's own apps, which reach it only when its server runs here.
 #[tauri::command]
 pub(crate) fn file_outside(hub: Hubbed<'_>, at: TaskRef, path: String, how: Outside) -> Result<(), String> {
-    if hub.key_elsewhere(&at.server).is_some() {
+    if hub.id_elsewhere(&at.server).is_some() {
         return Err(format!("{} runs on another machine", hub.label(&at.server)));
     }
     let relative = Path::new(&path);

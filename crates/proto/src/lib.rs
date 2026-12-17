@@ -12,8 +12,8 @@ pub mod term;
 pub mod types;
 
 pub use frames::{
-    Error, Event, FileSize, Op, Outcome, Push, Request, Response, ServerFrame, StreamHeader, line, parse_args,
-    parse_request, request_from,
+    Error, Event, FRAME_BYTES, FileSize, Op, Outcome, Push, Request, Response, ServerFrame, StreamHeader, line,
+    parse_args, parse_request, request_from,
 };
 
 pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

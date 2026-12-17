@@ -101,9 +101,8 @@ fn end_host(address: &Path) {
 
 /// A client named `name` with `key`, which another identity of the same key makes a second process of one device.
 pub fn identity(name: &str, key: &DeviceKey) -> Identity {
-    let key = DeviceKey::from_pkcs8(key.pkcs8()).expect("a key");
-    let account = Book::memory(&key);
-    Identity::new(name.into(), key, account).expect("an identity")
+    let key = DeviceKey::from_seeds(key.seeds()).expect("a key");
+    Identity::new(name.into(), Book::memory(key)).expect("an identity")
 }
 
 pub fn local(socket: &Path) -> Address {

@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::account::{Account, AccountId, Signed};
-use crate::device::PublicKey;
+use crate::account::{Account, AccountId, Digest, Holds, Signed};
+use crate::device::{DeviceId, PublicKeys, Signature};
 use crate::frames::Op;
-use crate::pairing::{Invite, Proof};
-use crate::remote::RelayUrl;
+use crate::pairing::{Invite, LinkId, Secret};
+use crate::remote::{EndpointId, RelayUrl};
 use crate::schema::{Field, record};
 use crate::settings::Settings;
 use crate::types::{
@@ -35,7 +35,7 @@ pub struct Revised {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Welcome {
-    pub server: String,
+    pub server: Hosted,
     pub rev: u64,
 }
 
@@ -111,15 +111,14 @@ pub struct Offer {
     pub expires_at: i64,
 }
 
-/// A member device of an account the server trusts.
+/// A device in an account the server trusts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct PairedClient {
     /// The name the device last gave, else the one its account gives it.
     pub name: String,
-    /// The device's key, which is who it is.
     #[ts(type = "string")]
-    pub key: PublicKey,
+    pub id: DeviceId,
     /// Whether this server runs on the device's machine, which reaches it over its local socket.
     pub hosts: bool,
     pub connected: bool,
@@ -127,7 +126,7 @@ pub struct PairedClient {
     pub seen_at: Option<i64>,
 }
 
-/// An account the server trusts, and its member devices.
+/// An account the server trusts, and the devices in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct PairedAccount {
@@ -147,14 +146,14 @@ pub struct Accounts {
 pub struct Paired {
     /// The server's name, which the client lists it under.
     pub server: String,
-    pub proof: Proof,
 }
 
 /// The server as a device of the account lists it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hosted {
-    pub key: PublicKey,
+    pub id: DeviceId,
+    pub endpoint: EndpointId,
     pub relay: RelayUrl,
     pub name: String,
 }
@@ -162,11 +161,64 @@ pub struct Hosted {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Synced {
-    /// The account merged with the server's log of it.
-    pub account: Account,
-    /// The account's settings merged with the server's.
+    /// What the server holds of the account once it took what the device sent.
+    pub holds: Holds,
+    /// The entries the device lacks, or the first of them.
+    pub entries: Vec<Signed>,
+    /// The settings the device lacks, or the first of them.
     pub settings: Settings,
-    pub server: Hosted,
+    /// Whether the device lacks more than this carries, and asks again for the rest.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkOffer {
+    /// When the link stops working, in milliseconds since 1970.
+    pub expires_at: i64,
+}
+
+/// A device that asks to be let into an account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asking {
+    pub device: PublicKeys,
+    pub name: String,
+    /// Shows the link's maker that this very device, under this name, read the link.
+    pub proof: Digest,
+    /// Binds the device to the number it drew, before it learns the link maker's.
+    pub commitment: Digest,
+}
+
+/// The link maker's number, which the server passes to the asking device once that device committed to its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offered {
+    pub reveal: Digest,
+}
+
+/// The asking device's number, and its signature that it asks into the account under its name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revealed {
+    pub reveal: Digest,
+    pub consent: Signature,
+}
+
+/// What the device asking on a link sent the link maker last.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Joining {
+    Asks(Asking),
+    Reveals(Revealed),
+}
+
+/// The account a device was let into.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LetIn {
+    pub account: Account,
+    pub settings: Settings,
 }
 
 op!(
@@ -178,40 +230,79 @@ op!(
     PairingList = "pairing.list" -> Accounts {}
 );
 op!(
-    /// Stop trusting an account, closing its devices' connections and freeing their locks; it pairs again only with a new invite.
-    PairingForget = "pairing.forget" -> Done {
-        /// The account's id.
-        account: AccountId,
+    /// Trust the account of the client on this server's machine: the local socket alone sends it.
+    PairingTrust = "pairing.trust" -> Done {
+        /// The account's whole log.
+        account: Account,
     }
 );
 op!(
-    /// Pair with an invite's code: one of the two requests an unpaired device may send, on its connection's first stream.
+    /// Pair with an invite's code: one of the two requests an unpaired device may send. Once it is accepted, `pairing.introduce` follows on the same stream.
     PairingPair = "pairing.pair" -> Paired {
+        /// The invite's one-time code.
+        code: Secret,
+    }
+);
+op!(
+    /// Follow an accepted `pairing.pair` with who the client is, which spends the code.
+    PairingIntroduce = "pairing.introduce" -> Done {
         /// The client's name, as terminal lock holders see it.
         client: String,
-        /// The client's proof that it holds the code.
-        proof: Proof,
-        /// The client's account, which the server trusts once the code is proved.
+        /// The client's account, which holds the client and lists this server; the server then trusts it.
         account: Account,
     }
 );
 op!(
-    /// Merge this device's account, and the accounts it left, into the server's logs, and the account's settings into the server's, and return the merged account and settings.
+    /// Trade what this device and the server each lack of a trusted account's log and settings.
     AccountSync = "account.sync" -> Synced {
-        account: Account,
-        /// Each account this device left, so a server that trusted one follows it.
-        former: Vec<Account>,
-        /// The account's settings as this device holds them.
+        /// The account's id.
+        account: AccountId,
+        /// What this device holds.
+        holds: Holds,
+        /// The entries this device knows the server lacks.
+        entries: Vec<Signed>,
+        /// The settings this device knows the server lacks.
         settings: Settings,
     }
 );
 op!(
-    /// Join a trusted account with a link's invite: one of the two requests an unpaired device may send.
-    AccountJoin = "account.join" -> Synced {
-        /// The id of the account the link names.
+    /// Open a one-time link into a trusted account, good for 10 minutes. The server learns the link's id alone, never the secret it is made from.
+    AccountOffer = "account.offer" -> LinkOffer {
+        /// The account's id.
         account: AccountId,
-        /// The device's `join` entry.
-        join: Signed,
+        /// The link's id.
+        link: LinkId,
+    }
+);
+op!(
+    /// Wait for a device to ask on a link this client opened, or reveal this client's number and wait for the device's; null once the link ends.
+    AccountAsked = "account.asked" -> Option<Joining> {
+        /// The link's id.
+        link: LinkId,
+        /// This client's number once the device asked, or null to wait for it to ask.
+        reveal: Option<Digest>,
+    }
+);
+op!(
+    /// Ask to be let into the account a link was opened for, trade numbers with its maker, and wait for the answer: one of the two requests an unpaired device may send. The server replies with the maker's number first, and the device's `Revealed` follows on the same stream.
+    AccountAsk = "account.ask" -> LetIn {
+        /// The link's id.
+        link: LinkId,
+        /// The name this device goes by.
+        name: String,
+        /// What shows the link's maker that this device, under this name, read the link.
+        proof: Digest,
+        /// The commitment to the number this device drew.
+        commitment: Digest,
+    }
+);
+op!(
+    /// Answer the device asking on a link, ending the link.
+    AccountAnswer = "account.answer" -> Done {
+        /// The link's id.
+        link: LinkId,
+        /// The admission both devices signed, or null to decline the device.
+        admit: Option<Signed>,
     }
 );
 
@@ -786,7 +877,6 @@ pub fn commands() -> Vec<Command> {
         command::<BrowserMove>(),
         command::<PairingOffer>(),
         command::<PairingList>(),
-        command::<PairingForget>(),
         command::<ServerVersion>(),
     ]
 }

@@ -32,7 +32,7 @@ Each task has an editor, a browser and terminal panels beside its agent.
 
 ### Pair a server, share it
 
-Pair a device by scanning a server's QR code or pasting its invite. Hand the same invite to a teammate and their account gets in, every device of theirs with it. The server's menu lists each account, and any of them can be revoked.
+Pair a device by scanning a server's QR code or pasting its invite. Hand the same invite to a teammate and their account gets in, every device of theirs with it. The server's menu lists each account, and an account leaves a server only by forgetting it.
 
 <img src="docs/readme/share.webp" alt="The laptop showing a server's one-time pairing code, and a teammate's phone that read it, about to pair" width="100%">
 

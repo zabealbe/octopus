@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { COMMANDS, EVENTS } from "./generated.ts";
 import type {
   AccountView,
+  AskingView,
   Boot,
   BrowserId,
   BrowserTarget,
@@ -14,6 +15,7 @@ import type {
   Folder,
   HarnessStatus,
   Harnesses,
+  LetInView,
   Match,
   Model,
   NewTask,
@@ -56,14 +58,21 @@ export const backend = {
   serverPair: (invite: string) => invoke<string>(octopus("server_pair"), { invite }),
   serverOffer: (server: string) => invoke<ShownOffer>(octopus("server_offer"), { server }),
   serverAccounts: (server: string) => invoke<PairedAccount[]>(octopus("server_accounts"), { server }),
-  /** Stops the server trusting the account, which is its id in full. */
-  serverRevoke: (server: string, account: string) => invoke<void>(octopus("server_revoke"), { server, account }),
   /** A fresh link to this account, held by a reachable server for 10 minutes. */
   accountLink: () => invoke<ShownLink>(octopus("account_link")),
-  /** Joins the account the link names, bringing this client's servers along. */
-  accountJoin: (link: string) => invoke<void>(octopus("account_join"), { link }),
-  /** Removes the device whose key, in hex, is `device`. */
+  /** Waits for a device to ask on the link this client made and trade numbers; null once the link ends. */
+  accountAsked: () => invoke<AskingView | null>(octopus("account_asked")),
+  accountAnswer: (approve: boolean) => invoke<void>(octopus("account_answer"), { approve }),
+  /** Asks on `link`, resolving to the six digits both devices show; rejects naming the part of the link that is wrong. */
+  accountAsk: (link: string) => invoke<string>(octopus("account_ask"), { link }),
+  /** Waits to be let in on the link asked on, resolving to the account this client may then join. */
+  accountAnswered: () => invoke<LetInView>(octopus("account_answered")),
+  /** Joins the account that let this client in, as a new device. */
+  accountJoin: () => invoke<void>(octopus("account_join")),
+  accountTurnDown: () => invoke<void>(octopus("account_turn_down")),
+  /** Removes the device with the id `device` from the account. */
   accountRemove: (device: string) => invoke<void>(octopus("account_remove"), { device }),
+  /** Leaves the account and starts over as a new device with no servers. */
   accountLeave: () => invoke<void>(octopus("account_leave")),
   /** Sets the setting on every device of the account, resolving to the account as it then reads. */
   settingsSet: (setting: Setting) => invoke<AccountView>(octopus("settings_set"), { setting }),
@@ -72,7 +81,7 @@ export const backend = {
   serversRefresh: () => invoke<void>(octopus("servers_refresh")),
   /** Renames the server on every device of the account. */
   serverRename: (server: string, name: string) => invoke<void>(octopus("server_rename"), { server, name }),
-  /** Forgets the server on every device of the account. */
+  /** Removes the server from the account and tells it to stop trusting the account. */
   serverForget: (server: string) => invoke<void>(octopus("server_forget"), { server }),
   /** A null swatch adds the workspace with the auto color. */
   workspaceAdd: (server: string, name: string, root: string, swatch: Swatch | null) =>

@@ -1,6 +1,6 @@
 //! The hosts under `localhost` a browser panel's engine loads a server's pages from, which lead through this client's
-//! `Door` and nowhere else. A server on another machine has one host, named by its key, whose ports are the ports on its
-//! machine: its `localhost:3000` loads from `<key>.localhost:3000`, so two servers' pages on one port share nothing. A
+//! `Door` and nowhere else. A server on another machine has one host, named by its id, whose ports are the ports on its
+//! machine: its `localhost:3000` loads from `<id>.localhost:3000`, so two servers' pages on one port share nothing. A
 //! file page's root, the directory of the file a page loads from, has a host named at random for as long as this client
 //! runs, so a page shares its origin with its own root's files alone and names no root it was not loaded from.
 
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use octopus_proto::device::PublicKey;
+use octopus_proto::device::DeviceId;
 use percent_encoding::percent_decode_str;
 use tauri::Url;
 
@@ -16,8 +16,8 @@ use crate::lock;
 
 const UNDER: &str = ".localhost";
 const ROOT_BYTES: usize = 16;
-/// As much of a server's key as tells it from every other, within the 63 characters of a host's label.
-const KEY_CHARS: usize = 32;
+/// As much of a server's id as tells it from every other, within the 63 characters of a host's label.
+const ID_CHARS: usize = 32;
 
 /// What a host's pages are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +48,8 @@ pub(crate) fn is_loopback(page: &Url) -> bool {
 }
 
 impl PageHosts {
-    /// Where an engine loads `page` of `server` from, whose key is `elsewhere` when it runs on another machine.
-    pub fn loaded_from(&self, server: &str, elsewhere: Option<PublicKey>, page: &Url) -> Result<Url, String> {
+    /// Where an engine loads `page` of `server` from, whose id is `elsewhere` when it runs on another machine.
+    pub fn loaded_from(&self, server: &str, elsewhere: Option<DeviceId>, page: &Url) -> Result<Url, String> {
         if page.scheme() == "file" {
             let file = page.to_file_path().map_err(|()| format!("{page} names no absolute path"))?;
             let root = file.parent().ok_or_else(|| format!("{page} names no file"))?.display().to_string();
@@ -61,8 +61,8 @@ impl PageHosts {
             return Ok(loaded);
         }
         let mut loaded = page.clone();
-        if let Some(key) = elsewhere.filter(|_| is_loopback(page)) {
-            let host = key.hex()[..KEY_CHARS].to_string();
+        if let Some(id) = elsewhere.filter(|_| is_loopback(page)) {
+            let host = id.hex()[..ID_CHARS].to_string();
             loaded.set_host(Some(&format!("{host}{UNDER}"))).map_err(|error| error.to_string())?;
             lock(&self.0).insert(host, Host { server: server.to_string(), pages: Pages::Ports });
         }
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn a_servers_localhost_loads_from_a_host_of_its_own_and_reads_back_as_localhost() {
         let hosts = PageHosts::default();
-        let [mini, laptop] = [(); 2].map(|()| DeviceKey::generate().public());
+        let [mini, laptop] = [(); 2].map(|()| DeviceKey::generate().id());
         let page = url("http://localhost:3000/a?b#c");
         let on_mini = hosts.loaded_from("mac mini", Some(mini), &page).expect("a page");
         let on_laptop = hosts.loaded_from("laptop", Some(laptop), &page).expect("a page");

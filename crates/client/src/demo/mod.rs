@@ -18,16 +18,17 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use anyhow::bail;
 use octopus_proto::account::Change;
-use octopus_proto::device::PublicKey;
+use octopus_proto::device::DeviceId;
 use octopus_proto::ops::{
     AccountSync, AgentReportSession, BrowserClose, BrowserMove, BrowserOpen, BrowserReport, Done, FileCopy, FileCreate,
     FileDelete, FileList, FileMove, FileSearch, FileWrite, FolderGet, HarnessCheck, HarnessList, HarnessSet,
-    HarnessStatus, Harnesses, Offer, PairingForget, PairingList, PairingOffer, ServerVersion, SessionHello,
-    SessionPing, SessionSync, Synced, TaskArchive, TaskCreate, TaskFocus, TaskGet, TaskMove, TaskRename, TaskSetParent,
+    HarnessStatus, Harnesses, Offer, PairingList, PairingOffer, PairingTrust, ServerVersion, SessionHello, SessionPing,
+    SessionSync, Synced, TaskArchive, TaskCreate, TaskFocus, TaskGet, TaskMove, TaskRename, TaskSetParent,
     TaskSetSession, TaskSetWorkspace, TermClaim, TermClose, TermOpen, TermResize, TermSend, TermTakeLock, Version,
     Welcome, WorkspaceAdd, WorkspaceList, WorkspaceRemove, WorkspaceRename, WorkspaceSetColor,
 };
-use octopus_proto::remote::{self, RelayUrl};
+use octopus_proto::remote::{self, EndpointId, RelayUrl};
+use octopus_proto::settings::Settings;
 use octopus_proto::types::{PtyId, ReadDir, Stream};
 use octopus_proto::{
     Error, FileSize, Op, Outcome, Request, Response, StreamHeader, line, parse_args, parse_request, request_from,
@@ -64,21 +65,22 @@ impl Computer {
         (self == Self::Blank).then_some(sessions::FIRST)
     }
 
-    fn key(self) -> PublicKey {
-        static TIDEPOOL: LazyLock<PublicKey> = LazyLock::new(|| {
-            "ed25519:89d59ce09b75a51895943d11c5b478187ddd3c1b777797cd94cb12786f8a3634"
-                .parse()
-                .expect("a point on the curve")
+    fn id(self) -> DeviceId {
+        static TIDEPOOL: LazyLock<DeviceId> = LazyLock::new(|| {
+            "octopus:89d59ce09b75a51895943d11c5b478187ddd3c1b777797cd94cb12786f8a3634".parse().expect("an id")
         });
-        static BLANK: LazyLock<PublicKey> = LazyLock::new(|| {
-            "ed25519:a8a1598d1effa517da42e2d8a84f4f4eb6f2643b4b9f439701593d9a253b3bd2"
-                .parse()
-                .expect("a point on the curve")
+        static BLANK: LazyLock<DeviceId> = LazyLock::new(|| {
+            "octopus:a8a1598d1effa517da42e2d8a84f4f4eb6f2643b4b9f439701593d9a253b3bd2".parse().expect("an id")
         });
         match self {
             Self::Tidepool => *TIDEPOOL,
             Self::Blank => *BLANK,
         }
+    }
+
+    /// Where its listing says to dial it, which nothing does.
+    fn endpoint(self) -> EndpointId {
+        EndpointId::from_bytes(self.id().as_bytes()).expect("a point on the curve")
     }
 }
 
@@ -92,47 +94,49 @@ pub fn is_code(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case(CODE)
 }
 
-/// The key the pairing sheet shows for `text`, when it is the demo code.
-pub fn key_of(text: &str) -> Option<PublicKey> {
-    is_code(text).then(|| Computer::Tidepool.key())
+/// The id the pairing sheet shows for `text`, when it is the demo code.
+pub fn id_of(text: &str) -> Option<DeviceId> {
+    is_code(text).then(|| Computer::Tidepool.id())
 }
 
 /// Lists `computer` in `me`'s account, as pairing lists a server, and resolves to its name.
 pub fn pair(me: &Identity, computer: Computer) -> anyhow::Result<String> {
-    let key = computer.key();
-    if let Some(listed) = me.account.state().servers.into_iter().find(|listed| listed.key == key) {
+    let id = computer.id();
+    if let Some(listed) = me.account.state().servers.into_iter().find(|listed| listed.id == id) {
         bail!("Already paired as {}.", listed.name);
     }
-    me.account
-        .append(&me.key, Change::ListServer { server: key, relay: RELAY.clone(), name: NAME.into(), host: None })?;
+    let (endpoint, relay) = (computer.endpoint(), RELAY.clone());
+    me.account.append(Change::ListServer { server: id, endpoint, relay, name: NAME.into(), host: None })?;
     Ok(NAME.into())
 }
 
 /// Takes `computer` out of `me`'s account, when it lists it, as forgetting a server does.
 pub fn forget(me: &Identity, computer: Computer) -> anyhow::Result<()> {
-    let key = computer.key();
-    if me.account.state().servers.iter().any(|listed| listed.key == key) {
-        me.account.append(&me.key, Change::ForgetServer { server: key })?;
+    let id = computer.id();
+    if me.account.state().servers.iter().any(|listed| listed.id == id) {
+        me.account.append(Change::ForgetServer { server: id })?;
     }
     Ok(())
 }
 
-/// The demo computer at `key` and `relay`, if one is.
-pub(crate) fn reaches(key: &PublicKey, relay: &RelayUrl) -> Option<Computer> {
-    let computer = Computer::ALL.into_iter().find(|computer| computer.key() == *key)?;
+/// The demo computer with `id` at `relay`, if one is.
+pub(crate) fn reaches(id: &DeviceId, relay: &RelayUrl) -> Option<Computer> {
+    let computer = Computer::ALL.into_iter().find(|computer| computer.id() == *id)?;
     (relay == &*RELAY).then_some(computer)
 }
 
-/// One client's way into a demo computer, which knows the client by the device key it dials from, as a server knows
-/// a client by the key its handshake proves.
+/// One client's way into a demo computer, which knows the client by the device id it dials from, as a server knows
+/// a client by the keys it proves.
 pub(crate) struct Line {
     demo: Arc<Demo>,
-    client: PublicKey,
+    client: DeviceId,
 }
 
 impl Line {
-    pub(crate) fn dial(computer: Computer, client: PublicKey) -> Self {
-        Self { demo: Demo::running(computer), client }
+    pub(crate) fn dial(computer: Computer, me: &Identity) -> Self {
+        let demo = Demo::running(computer);
+        demo.world().keep_account(me.account.account());
+        Self { demo, client: me.key().id() }
     }
 
     /// A fresh stream to the demo computer, which reads its first line as a request or a data stream's header.
@@ -198,18 +202,18 @@ impl Demo {
         ops! {
             SessionHello => |op| {
                 caller.name = op.client;
-                Ok(Welcome { server: NAME.into(), rev: world.rev() })
+                Ok(Welcome { server: world.hosted(), rev: world.rev() })
             };
             SessionSync => |_| Ok(world.snapshot());
             SessionPing => |_| Ok(Done {});
             ServerVersion => |_| Ok(Version { version: env!("CARGO_PKG_VERSION").into() });
             AccountSync => |op| {
-                world.keep_account(&op.account);
-                Ok(Synced { account: op.account, settings: op.settings, server: world.hosted() })
+                let settings = Settings::new(op.account);
+                Ok(Synced { holds: op.holds, entries: Vec::new(), settings, more: false })
             };
             PairingOffer => |_| Err::<Offer, Error>(Error::conflict("the demo pairs nothing"));
             PairingList => |_| Ok(world.accounts(caller));
-            PairingForget => |_| refused("keeps every account");
+            PairingTrust => |_| refused("takes no account");
             WorkspaceAdd => |op| world.workspace_add(op);
             WorkspaceList => |_| Ok(world.workspace_list());
             WorkspaceRename => |op| world.workspace_rename(op);
@@ -263,7 +267,7 @@ async fn send_line<W: AsyncWrite + Unpin>(write: &mut W, frame: &impl serde::Ser
     write.write_all(line(frame).as_bytes()).await
 }
 
-async fn serve(demo: Arc<Demo>, client: PublicKey, stream: DuplexStream) {
+async fn serve(demo: Arc<Demo>, client: DeviceId, stream: DuplexStream) {
     let (read, mut write) = tokio::io::split(stream);
     let mut read = BufReader::new(read);
     let mut first = String::new();
@@ -278,10 +282,10 @@ async fn serve(demo: Arc<Demo>, client: PublicKey, stream: DuplexStream) {
         }
     };
     if first.get("open").is_none() {
-        return control(demo, Caller { key: client, name: String::new() }, request_from(first), read, write).await;
+        return control(demo, Caller { device: client, name: String::new() }, request_from(first), read, write).await;
     }
     match serde_json::from_value::<StreamHeader>(first) {
-        Ok(header) => data(demo, Caller { key: client, name: header.client }, header.open, read, write).await,
+        Ok(header) => data(demo, Caller { device: client, name: header.client }, header.open, read, write).await,
         Err(error) => drop(send_line(&mut write, &Outcome::Err(Error::invalid(error))).await),
     }
 }
@@ -401,7 +405,7 @@ async fn terminal(
     mut read: impl AsyncRead + Unpin,
     mut write: impl AsyncWrite + Unpin,
 ) {
-    let attached = demo.world().attach(&pty, caller.key);
+    let attached = demo.world().attach(&pty, caller.device);
     let (screen, mut pieces) = match attached {
         Ok(attached) => attached,
         Err(error) => {
@@ -421,7 +425,7 @@ async fn terminal(
                 Ok(count @ 1..) => {
                     let text = String::from_utf8_lossy(&keys[..count]).into_owned();
                     let mut world = demo.world();
-                    let typed = world.type_into(&pty, &caller.key, &text);
+                    let typed = world.type_into(&pty, &caller.device, &text);
                     demo.run_typed(&mut world, &pty, typed);
                     true
                 }
@@ -429,7 +433,7 @@ async fn terminal(
             },
         };
     }
-    demo.world().detach(&pty, caller.key);
+    demo.world().detach(&pty, caller.device);
     let _client_gone = write.shutdown().await;
 }
 
@@ -468,15 +472,17 @@ mod tests {
 
     #[tokio::test]
     async fn the_demo_code_lists_a_server_whose_shell_and_agent_answer_their_holder() {
-        let key = DeviceKey::generate();
-        let book = Book::memory(&key);
-        let me = Identity::new("phone".into(), key, book).expect("an identity");
+        let me = Identity::new("phone".into(), Book::memory(DeviceKey::generate())).expect("an identity");
         assert!(super::is_code(" OCTOPUS://demo\n"));
         assert_eq!(super::pair(&me, Computer::Tidepool).expect("listed"), super::NAME);
         assert!(super::pair(&me, Computer::Tidepool).is_err(), "a second pairing pairs nothing");
         let listed = me.account.state().servers.into_iter().next().expect("the demo is listed");
-        let connection =
-            Connection::connect(&Address::Remote { key: listed.key, relay: listed.relay }, &me).await.expect("connect");
+        let connection = Connection::connect(
+            &Address::Remote { id: listed.id, endpoint: listed.endpoint, relay: listed.relay },
+            &me,
+        )
+        .await
+        .expect("connect");
         let snapshot = connection.call(&SessionSync { since_rev: None }).await.expect("sync");
         let unstarted = snapshot.tasks.iter().find(|task| task.state.is_live() && task.panels.is_empty());
         let task = unstarted.expect("a task whose agent never started").id.clone();
@@ -490,13 +496,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_blank_demo_starts_empty_and_its_first_task_takes_a_request() {
-        let key = DeviceKey::generate();
-        let book = Book::memory(&key);
-        let me = Identity::new("laptop".into(), key, book).expect("an identity");
+        let me = Identity::new("laptop".into(), Book::memory(DeviceKey::generate())).expect("an identity");
         super::pair(&me, Computer::Blank).expect("listed");
         let listed = me.account.state().servers.into_iter().next().expect("the blank demo is listed");
-        let connection =
-            Connection::connect(&Address::Remote { key: listed.key, relay: listed.relay }, &me).await.expect("connect");
+        let connection = Connection::connect(
+            &Address::Remote { id: listed.id, endpoint: listed.endpoint, relay: listed.relay },
+            &me,
+        )
+        .await
+        .expect("connect");
         let snapshot = connection.call(&SessionSync { since_rev: None }).await.expect("sync");
         assert!(snapshot.workspaces.is_empty() && snapshot.tasks.is_empty(), "the blank demo holds nothing");
         let home = connection.call(&FolderGet { folder: "~".into() }).await.expect("home");

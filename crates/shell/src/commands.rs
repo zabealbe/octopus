@@ -5,16 +5,14 @@ use std::time::Instant;
 
 use octopus_client::CallError;
 use octopus_proto::Error;
-use octopus_proto::account::{AccountId, Link};
-use octopus_proto::device::PublicKey;
 use octopus_proto::ops::{
     BrowserClose, BrowserMove, BrowserOpen, Entry, EntryKind, FileCopy, FileCreate, FileDelete, FileList, FileMove,
     FileSearch, FileWrite, Folder, FolderGet, HarnessCheck, HarnessList, HarnessStatus, Harnesses, Match, Offer,
-    PairedAccount, PairingForget, PairingList, PairingOffer, TaskArchive, TaskCreate, TaskMove, TaskRename,
-    TaskSetParent, TaskSetWorkspace, TermClaim, TermClose, TermInstallMicrophone, TermOpen, TermResize, TermTakeLock,
-    WorkspaceAdd, WorkspaceRemove,
+    PairedAccount, PairingList, PairingOffer, TaskArchive, TaskCreate, TaskMove, TaskRename, TaskSetParent,
+    TaskSetWorkspace, TermClaim, TermClose, TermInstallMicrophone, TermOpen, TermResize, TermTakeLock, WorkspaceAdd,
+    WorkspaceRemove,
 };
-use octopus_proto::pairing::Invite;
+use octopus_proto::pairing::{Invite, Link};
 use octopus_proto::settings::Setting;
 use octopus_proto::types::{
     BrowserId, BrowserTarget, Color, Mode, PtyId, SessionStart, Swatch, TaskId, TaskState, WorkspaceId,
@@ -24,7 +22,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Runtime, State};
 use ts_rs::TS;
 
-use crate::hub::{AccountView, Hub, Model, ServerView};
+use crate::hub::{AccountView, AskingView, Hub, LetInView, Model, ServerView};
 use crate::lock;
 use crate::served_files::ServedFiles;
 use crate::task_lists::{TaskRef, auto_swatch, awaits_resume};
@@ -47,9 +45,6 @@ pub(crate) struct ShownOffer {
 pub(crate) struct Boot {
     /// This client's name, which the server on its local socket knows it by.
     pub me: String,
-    /// This client's device key, which every server it is paired with knows it by.
-    #[ts(type = "string")]
-    pub key: PublicKey,
     pub account: AccountView,
     pub servers: Vec<ServerView>,
     pub model: Model,
@@ -60,10 +55,9 @@ pub(crate) struct Boot {
 
 #[tauri::command]
 pub fn boot(hub: Hubbed, ui: Uis) -> Boot {
-    let (me, key, account) = (hub.me.name(), hub.me.key.public(), hub.account());
+    let (me, account) = (hub.me.name(), hub.account());
     Boot {
         me,
-        key,
         account,
         servers: hub.servers(),
         model: hub.model(),
@@ -82,12 +76,12 @@ pub fn ui_act(ui: Uis, act: UiAct) -> Result<(), String> {
     ui.act(act)
 }
 
-/// Pairs with the server `invite` names, lists it, and resolves to its name. Re-pairing a listed server, to pin a new
-/// key, is the CLI's `pairing accept`; this window keeps the pins it started with.
+/// Pairs with the server `invite` names, lists it, and resolves to its name. Pairing with a listed server again
+/// is the CLI's `pairing accept`.
 #[tauri::command]
 pub async fn server_pair(hub: Hubbed<'_>, invite: Invite) -> Result<String, String> {
-    if let Some(name) = hub.listed_as(&invite.server) {
-        return Err(format!("{} is listed as {name}; re-pair it with `octopus pairing accept`", invite.server));
+    if let Some(name) = hub.listed_as(&invite.reach.server) {
+        return Err(format!("{} is listed as {name}; re-pair it with `octopus pairing accept`", invite.reach.server));
     }
     hub.pair(&invite).await.map_err(|error| format!("{error:#}"))
 }
@@ -102,11 +96,6 @@ pub async fn server_offer(hub: Hubbed<'_>, server: String) -> Result<ShownOffer,
 #[tauri::command]
 pub async fn server_accounts(hub: Hubbed<'_>, server: String) -> Result<Vec<PairedAccount>, String> {
     Ok(hub.call(&server, &PairingList {}).await?.accounts)
-}
-
-#[tauri::command]
-pub async fn server_revoke(hub: Hubbed<'_>, server: String, account: AccountId) -> Result<(), String> {
-    hub.call(&server, &PairingForget { account }).await.map(drop)
 }
 
 /// A link as the window shows it, beside the link drawn as an SVG QR code.
@@ -125,36 +114,62 @@ pub async fn account_link(hub: Hubbed<'_>) -> Result<ShownLink, String> {
     Ok(ShownLink { qr, link: link.to_string(), expires_at })
 }
 
-/// Joins the account the link names, naming the part of the link that is wrong.
+/// Waits for a device to ask on the link this client made; null once the link closes.
 #[tauri::command]
-pub async fn account_join(hub: Hubbed<'_>, link: String) -> Result<(), String> {
+pub async fn account_asked(hub: Hubbed<'_>) -> Result<Option<AskingView>, String> {
+    hub.asked().await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn account_answer(hub: Hubbed<'_>, approve: bool) -> Result<(), String> {
+    hub.answer(approve).await.map_err(|error| format!("{error:#}"))
+}
+
+/// Asks on `link` as the new device this client would become, resolving to the six digits both devices show, or
+/// naming the part of the link that is wrong.
+#[tauri::command]
+pub async fn account_ask(hub: Hubbed<'_>, link: String) -> Result<String, String> {
     let link: Link = link.trim().parse()?;
-    octopus_client::servers::join(&link, &hub.me).await.map_err(|error| format!("{error:#}"))
+    hub.ask_in(&link).await.map_err(|error| format!("{error:#}"))
+}
+
+/// Waits for the device that made the link to let this client in, and resolves to the account it may then join.
+#[tauri::command]
+pub async fn account_answered(hub: Hubbed<'_>) -> Result<LetInView, String> {
+    hub.answered().await.map_err(|error| format!("{error:#}"))
+}
+
+/// Joins the account that let this client in.
+#[tauri::command]
+pub async fn account_join(hub: Hubbed<'_>) -> Result<(), String> {
+    hub.join().await.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn account_turn_down(hub: Hubbed<'_>) -> Result<(), String> {
+    hub.turn_down().await.map_err(|error| format!("{error:#}"))
 }
 
 /// Sets the setting on every device of the account, resolving to the account as it then reads.
 #[tauri::command]
 pub fn settings_set(hub: Hubbed, setting: Setting) -> Result<AccountView, String> {
-    hub.me
-        .account
-        .update_settings(|settings| settings.set(&hub.me.key, setting))
-        .map_err(|error| format!("{error:#}"))?;
+    hub.me.account.update_settings(|settings, key| settings.set(key, setting)).map_err(|error| format!("{error:#}"))?;
     Ok(hub.account())
 }
 
 #[tauri::command]
-pub fn account_remove(hub: Hubbed, device: String) -> Result<(), String> {
-    hub.remove_device(&device).map_err(|error| format!("{error:#}"))
+pub async fn account_remove(hub: Hubbed<'_>, device: String) -> Result<(), String> {
+    hub.remove_device(&device).await.map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
-pub fn account_leave(hub: Hubbed) -> Result<(), String> {
-    hub.start_afresh(true).map_err(|error| format!("{error:#}"))
+pub async fn account_leave(hub: Hubbed<'_>) -> Result<(), String> {
+    hub.leave().await.map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
 pub fn account_start_over(hub: Hubbed) -> Result<(), String> {
-    hub.start_afresh(false).map_err(|error| format!("{error:#}"))
+    hub.start_over().map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -168,8 +183,8 @@ pub fn server_rename(hub: Hubbed, server: String, name: String) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn server_forget(hub: Hubbed, server: String) -> Result<(), String> {
-    hub.forget_server(&server).map_err(|error| format!("{error:#}"))
+pub async fn server_forget(hub: Hubbed<'_>, server: String) -> Result<(), String> {
+    hub.forget_server(&server).await.map_err(|error| format!("{error:#}"))
 }
 
 fn picked(swatch: Option<Swatch>) -> Color {

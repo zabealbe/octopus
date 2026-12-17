@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Context;
 use octopus_client::demo;
 use octopus_client::servers::{self, Config};
-use octopus_proto::account::Link;
-use octopus_proto::pairing::Invite;
+use octopus_proto::pairing::{Invite, Link};
 use octopus_shell::hub::Hub;
 use tauri::State;
 
@@ -49,23 +48,15 @@ pub(crate) fn phone_named(phone: State<Phone>) -> bool {
     phone.named.load(Ordering::Relaxed)
 }
 
-/// Reads the key, in hex, of the server an invite pairs, shown before pairing spends it, naming the part of the
+/// Reads the id, in hex, of the server an invite pairs, shown before pairing spends it, naming the part of the
 /// invite that is wrong.
 #[tauri::command]
-pub(crate) fn phone_invite_key(invite: String) -> Result<String, String> {
-    if let Some(key) = demo::key_of(&invite) {
-        return Ok(key.hex());
+pub(crate) fn phone_invite_id(invite: String) -> Result<String, String> {
+    if let Some(id) = demo::id_of(&invite) {
+        return Ok(id.hex());
     }
     let invite: Invite = invite.trim().parse()?;
-    Ok(invite.server.hex())
-}
-
-/// Reads the first eight hex digits of the account a link joins, shown before joining spends it, naming the part of
-/// the link that is wrong.
-#[tauri::command]
-pub(crate) fn phone_link_account(link: String) -> Result<String, String> {
-    let link: Link = link.trim().parse()?;
-    Ok(link.account.short())
+    Ok(invite.reach.server.hex())
 }
 
 /// Pairs with the server `invite` names and resolves to its name. A phone that has never paired names itself `name`
@@ -81,23 +72,36 @@ pub(crate) async fn phone_pair(
         return named(&hub, &phone, name, async || demo::pair(&hub.me, demo::Computer::Tidepool)).await;
     }
     let invite: Invite = invite.trim().parse()?;
-    if let Some(listed) = hub.listed_as(&invite.server) {
+    if let Some(listed) = hub.listed_as(&invite.reach.server) {
         return Err(format!("Already paired as {listed}."));
     }
     named(&hub, &phone, name, async || hub.pair(&invite).await).await
 }
 
-/// Joins the account `link` names. A phone that has never paired names itself `name` first; a named phone passes
-/// none.
+/// Reads a link before the phone asks on it, naming the part that is wrong.
 #[tauri::command]
-pub(crate) async fn phone_join(
+pub(crate) fn phone_link(link: String) -> Result<(), String> {
+    link.trim().parse::<Link>().map(drop)
+}
+
+/// Asks on `link` as the new device the phone would become, resolving to the six digits both devices show. A phone
+/// that has never paired names itself `name` first; a named phone passes none.
+#[tauri::command]
+pub(crate) async fn phone_ask(
     hub: State<'_, Arc<Hub>>,
     phone: State<'_, Phone>,
     link: String,
     name: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let link: Link = link.trim().parse()?;
-    named(&hub, &phone, name, async || servers::join(&link, &hub.me).await).await
+    named(&hub, &phone, name, async || hub.ask_in(&link).await).await
+}
+
+/// Gives back the name the phone took to ask on a link it then joined nothing through, so the next pairing or join asks
+/// for a name again.
+#[tauri::command]
+pub(crate) fn phone_unname(phone: State<Phone>) -> Result<(), String> {
+    phone.drop_name().map_err(|error| format!("{error:#}"))
 }
 
 /// Runs `act` under the name a phone that has never paired takes, which it gives back if `act` fails.
@@ -111,8 +115,8 @@ async fn named<T>(
     match (naming, name.as_deref().map(str::trim)) {
         (true, Some("") | None) => return Err("name this phone before its first pairing".into()),
         (true, Some(name)) => {
-            phone.keep_name(name).map_err(|error| format!("{error:#}"))?;
             hub.me.rename(name.to_string()).map_err(|error| format!("{error:#}"))?;
+            phone.keep_name(name).map_err(|error| format!("{error:#}"))?;
         }
         (false, Some(_)) => return Err("this phone keeps the name it first paired with".into()),
         (false, None) => {}

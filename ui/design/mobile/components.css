@@ -172,6 +172,7 @@
 .confirm .row2{display:flex;gap:var(--g2);justify-content:flex-end}
 .cmd{height:var(--h-row);margin:0 var(--rail);display:flex;align-items:center;gap:var(--g3);padding:0 var(--g3);border-radius:var(--r2);background:var(--fill);font:var(--t-id);color:var(--text)}
 .cmd .name{flex:1}
+.digits{margin:0 var(--rail);padding:var(--g3);border-radius:var(--r2);background:var(--fill);font:var(--t-title);font-family:var(--mono);text-align:center;color:var(--text)}
 .cmd.wrap{height:auto;padding:var(--g3)}
 .cmd.wrap .name{white-space:normal}
 .cmd .slot{color:var(--dim)}

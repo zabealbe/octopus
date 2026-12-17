@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
 
+permissions: {}
+
 jobs:
   check:
     strategy:
@@ -12,13 +14,17 @@ jobs:
       matrix:
         os: ${{ fromJSON(vars.CI_RUNNERS || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libasound2-dev
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
         working-directory: ui
       - if: runner.os == 'Linux'
@@ -32,14 +38,18 @@ jobs:
         working-directory: ui
       - run: bun run build
         working-directory: ui
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default stable
       - if: runner.environment == 'github-hosted'
-        uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@nextest
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest,cargo-deny
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
+      - if: runner.os == 'Linux'
+        run: cargo deny --locked check advisories sources
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p octopus-cli --no-default-features -- -D warnings
       - run: cargo tree -p octopus-cli --no-default-features -e normal > tree.txt && ! grep -E 'tauri|wry|webkit' tree.txt

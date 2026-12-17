@@ -8,6 +8,6 @@ Open an issue on the [issue tracker](https://github.com/zabealbe/octopus/issues)
 
 **How do I add another device?** On a device that's already paired, open the client menu and choose Link a device, then scan its code with the new device.
 
-**How do I remove a device or a teammate?** Open the server's menu on a paired device; it lists each account, each with Revoke.
+**How do I remove a device or a teammate?** Open the client menu on another device of your account and choose Remove beside the device. A teammate's account stops using a server when one of its own devices forgets that server.
 
 **Where is my data stored?** On your own computers. See the [privacy page](privacy.md).

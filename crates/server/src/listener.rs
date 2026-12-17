@@ -1,35 +1,45 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use octopus_proto::device::PublicKey;
+use octopus_proto::device::{DeviceId, PublicKeys};
 use octopus_proto::local::{self, Listener};
-use octopus_proto::ops::{AccountJoin, Done, PairingPair, SessionHello, SessionPing, WAITING_ON_THE_OS};
+use octopus_proto::ops::{
+    AccountAsk, AccountAsked, Done, PairingIntroduce, PairingPair, Revealed, SessionHello, SessionPing,
+    WAITING_ON_THE_OS,
+};
 use octopus_proto::remote::{self, Connection, Endpoint, SendStream};
 use octopus_proto::types::Stream;
 use octopus_proto::{
-    Error, FileSize, Op, Outcome, Request, Response, ServerFrame, StreamHeader, line, parse_args, parse_request,
-    request_from,
+    Error, FRAME_BYTES, FileSize, Op, Outcome, Request, Response, ServerFrame, StreamHeader, line, parse_args,
+    parse_request, request_from,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf,
+};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::client::Client;
 use crate::terminals::{Refusal, Terminal};
-use crate::{Server, report};
+use crate::{Server, lock, report};
 
 const WORKTREE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RECLAIM_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const INPUT_BYTES: usize = 4096;
 /// How long each step of pairing may take: the request arriving, and the reply being acknowledged.
 const PAIRING_PATIENCE: Duration = Duration::from_secs(10);
-/// A stream's first line carries at most an account, in a `pairing.pair`; an unpaired peer gets no more of the
-/// server's memory, and a longer line fails to parse.
-const FIRST_LINE_BYTES: u64 = 4 << 20;
+/// What a device the server does not know yet may send before it is let in: its request, and the number and
+/// signature `account.ask` reveals after it.
+const STRANGER_BYTES: u64 = 16 << 10;
+/// A stream's first line: its request or data stream header.
+const FIRST_LINE_BYTES: u64 = 16 << 10;
 /// Requests of one control connection waiting their turn; a client that sends faster waits on its stream.
 const QUEUED_REQUESTS: usize = 64;
 /// Connections at once whose client is not yet known to be paired.
 const UNPAIRED_CONNECTIONS: usize = 16;
+/// Handshakes at once before a new peer must first show that it receives at the address it sends from.
+const HANDSHAKES: usize = 64;
 /// Connections at once whose device proof has not arrived yet.
 const UNPROVEN_CONNECTIONS: usize = 64;
 
@@ -37,15 +47,14 @@ const NO_PROOF: &[u8] = b"no valid device proof";
 const NOTHING_ON_OFFER: &[u8] =
     b"unpaired, and no pairing code or link is on offer: each expires or is spent, so make a fresh one";
 const UNPAIRED: &[u8] = b"unpaired";
-const TOO_MANY_UNPROVEN: &[u8] = b"too many connections awaiting their device proof";
-const TOO_MANY_UNPAIRED: &[u8] = b"too many unpaired connections";
+const CROWDED_OUT: &[u8] = b"too many connections are waiting, and this one waited longest";
 
 /// Who a stream comes from: the local socket admits only the server's own OS user, and a paired device is the key
 /// it proved.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Peer {
     Local,
-    Paired(PublicKey),
+    Paired(PublicKeys),
 }
 
 impl Peer {
@@ -53,7 +62,7 @@ impl Peer {
     async fn hello(self, server: &Arc<Server>, name: String) -> Result<Client, Error> {
         match self {
             Self::Local => Ok(Client::Local(name)),
-            Self::Paired(key) => blocking(server, move |server| server.hello_paired(key, &name)).await,
+            Self::Paired(keys) => blocking(server, move |server| server.hello_paired(keys.id(), &name)).await,
         }
     }
 
@@ -61,7 +70,7 @@ impl Peer {
     fn stream(self, name: String) -> Client {
         match self {
             Self::Local => Client::Local(name),
-            Self::Paired(key) => Client::Paired(key),
+            Self::Paired(keys) => Client::Paired(keys.id()),
         }
     }
 }
@@ -95,100 +104,203 @@ pub async fn serve(server: Arc<Server>, local: Listener, remote: Endpoint) {
     .await
 }
 
+/// The connections at one step before they are let in. One more than it has places for closes the one that has waited
+/// longest, so strangers who hold every place cannot keep the next device out.
+struct WaitingRoom {
+    places: usize,
+    waiting: Mutex<VecDeque<Connection>>,
+}
+
+/// A connection's place in a waiting room, given back when dropped.
+struct Place<'a>(&'a WaitingRoom, usize);
+
+impl WaitingRoom {
+    fn new(places: usize) -> Self {
+        Self { places, waiting: Mutex::default() }
+    }
+
+    fn enter(&self, connection: &Connection) -> Place<'_> {
+        let mut waiting = lock(&self.waiting);
+        if waiting.len() == self.places
+            && let Some(longest) = waiting.pop_front()
+        {
+            longest.close(remote::REFUSED, CROWDED_OUT);
+        }
+        waiting.push_back(connection.clone());
+        Place(self, connection.stable_id())
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.waiting).retain(|connection| connection.stable_id() != self.1);
+    }
+}
+
 async fn serve_remote(server: Arc<Server>, endpoint: Endpoint) {
-    let unproven = Arc::new(Semaphore::new(UNPROVEN_CONNECTIONS));
-    let unpaired = Arc::new(Semaphore::new(UNPAIRED_CONNECTIONS));
+    let rooms = Arc::new((WaitingRoom::new(UNPROVEN_CONNECTIONS), WaitingRoom::new(UNPAIRED_CONNECTIONS)));
+    let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
     while let Some(incoming) = endpoint.accept().await {
-        let (server, unproven, unpaired) = (Arc::clone(&server), Arc::clone(&unproven), Arc::clone(&unpaired));
+        let handshaking = Arc::clone(&handshakes).try_acquire_owned();
+        if handshaking.is_err() && !incoming.remote_addr_validated() {
+            let _peer_gone = incoming.retry();
+            continue;
+        }
+        let (server, rooms) = (Arc::clone(&server), Arc::clone(&rooms));
         tokio::spawn(async move {
-            match incoming.await {
-                Ok(connection) => serve_remote_connection(server, connection, &unproven, &unpaired).await,
+            let shaken = incoming.await;
+            drop(handshaking);
+            match shaken {
+                Ok(connection) => serve_remote_connection(server, connection, &rooms.0, &rooms.1).await,
                 Err(error) => report!("an iroh handshake failed: {error}"),
             }
         });
     }
 }
 
-/// A device the server has not pinned is closed before any stream but its device proof is read, unless a code is on
-/// offer. Every stream of a paired connection carries the control frames or one data stream, as a local connection
-/// does.
+/// A device no trusted account holds is closed before any stream but its device proof is read, unless a code or a link
+/// is on offer, or a trusted account removed it, which it gets told. Every stream of a paired connection carries the
+/// control frames or one data stream, as a local connection does.
 async fn serve_remote_connection(
     server: Arc<Server>,
     connection: Connection,
-    unproven: &Semaphore,
-    unpaired: &Semaphore,
+    unproven: &WaitingRoom,
+    unpaired: &WaitingRoom,
 ) {
-    let Ok(proving) = unproven.try_acquire() else {
-        return connection.close(remote::REFUSED, TOO_MANY_UNPROVEN);
-    };
-    let Some(key) = remote::proven_device(&connection, server.device().public()).await else {
+    let proving = unproven.enter(&connection);
+    let Some(keys) = remote::meet(&connection, server.device()).await else {
         return connection.close(remote::REFUSED, NO_PROOF);
     };
     drop(proving);
-    if !track(&server, key, &connection).await {
-        if !blocking(&server, Server::offering).await {
-            return connection.close(remote::REFUSED, NOTHING_ON_OFFER);
+    let id = keys.id();
+    if !track(&server, id, &connection).await {
+        let (offering, refusal) =
+            blocking(&server, move |server| (server.offering(), lock(&server.state).refusal(&id))).await;
+        if !offering && refusal == Error::Unpaired {
+            return connection.close(remote::UNPAIRED, NOTHING_ON_OFFER);
         }
-        let Ok(_pairing) = unpaired.try_acquire() else {
-            return connection.close(remote::REFUSED, TOO_MANY_UNPAIRED);
-        };
-        if !pair(&server, &connection, key).await || !track(&server, key, &connection).await {
-            return connection.close(remote::REFUSED, UNPAIRED);
+        let place = unpaired.enter(&connection);
+        if !let_in(&server, &connection, &keys, refusal, place).await || !track(&server, id, &connection).await {
+            return connection.close(remote::UNPAIRED, UNPAIRED);
         }
     }
     remote::admit(&connection);
     while let Ok((send, receive)) = connection.accept_bi().await {
-        tokio::spawn(serve_stream(Arc::clone(&server), receive, send, Peer::Paired(key)));
+        tokio::spawn(serve_stream(Arc::clone(&server), receive, send, Peer::Paired(keys.clone())));
     }
-    blocking(&server, move |server| server.untrack(&key, &connection)).await;
+    blocking(&server, move |server| server.untrack(&id, &connection)).await;
 }
 
 /// Whether a trusted account holds `key`, keeping `connection` among its open ones if one does, so a removal or a
 /// forget closes it.
-async fn track(server: &Arc<Server>, key: PublicKey, connection: &Connection) -> bool {
+async fn track(server: &Arc<Server>, key: DeviceId, connection: &Connection) -> bool {
     let connection = connection.clone();
     blocking(server, move |server| server.track(key, &connection)).await
 }
 
-/// An unpaired device's first stream carries one `pairing.pair` or `account.join`; it is in once either succeeds.
-async fn pair(server: &Arc<Server>, connection: &Connection, key: PublicKey) -> bool {
+/// Reads one line of at most `bytes`, or none when the peer takes longer than `PAIRING_PATIENCE` over it.
+async fn line_within(lines: &mut (impl AsyncBufRead + Unpin), bytes: u64) -> Option<String> {
+    let mut line = String::new();
+    let mut bounded = lines.take(bytes);
+    tokio::time::timeout(PAIRING_PATIENCE, bounded.read_line(&mut line)).await.ok()?.ok()?;
+    Some(line)
+}
+
+fn encode(value: impl serde::Serialize) -> Result<Value, Error> {
+    serde_json::to_value(value).map_err(Error::internal)
+}
+
+/// Whether the request is one a device sends to be let in, whether or not the server knows it already.
+fn asks_in(request: &Request) -> bool {
+    [PairingPair::NAME, AccountAsk::NAME].contains(&request.op.as_str())
+}
+
+/// Serves the one stream of a device no trusted account holds, and tells whether it was let in; a removed device, or a
+/// request that does not ask to be let in, gets `refusal`. `place` is held only until its request proves a code or a
+/// link.
+async fn let_in(
+    server: &Arc<Server>,
+    connection: &Connection,
+    keys: &PublicKeys,
+    refusal: Error,
+    place: Place<'_>,
+) -> bool {
     let Ok(Ok((mut send, receive))) = tokio::time::timeout(PAIRING_PATIENCE, connection.accept_bi()).await else {
         return false;
     };
-    let mut first = String::new();
-    let mut bounded = BufReader::new(receive.take(FIRST_LINE_BYTES));
-    let Ok(Ok(_)) = tokio::time::timeout(PAIRING_PATIENCE, bounded.read_line(&mut first)).await else {
-        return false;
-    };
-    let (id, claimed) = match parse_request(&first) {
-        Ok(request) => (request.id, claim(server, key, &request).await),
+    let mut lines = BufReader::new(receive);
+    let Some(first) = line_within(&mut lines, STRANGER_BYTES).await else { return false };
+    let (id, answered) = match parse_request(&first) {
         Err((id, error)) => (id, Err(error)),
+        Ok(request) if refusal != Error::Unpaired || !asks_in(&request) => (request.id, Err(refusal)),
+        Ok(request) => {
+            let left = STRANGER_BYTES.saturating_sub(first.len() as u64);
+            knock(server, keys, &request, left, &mut lines, &mut send, || drop(place)).await
+        }
     };
-    let paired = claimed.is_ok();
-    if send.write_all(respond(id, Outcome::from(claimed)).as_bytes()).await.is_ok() && send.finish().is_ok() {
+    let let_in = answered.is_ok();
+    if send.write_all(respond(id, Outcome::from(answered)).as_bytes()).await.is_ok() && send.finish().is_ok() {
         // Closing the connection drops unacknowledged bytes, and a refusal must still reach the client.
         let _acknowledged_or_gone = tokio::time::timeout(PAIRING_PATIENCE, send.stopped()).await;
     }
-    paired
+    let_in
 }
 
-/// Trusts the account of the device proving `key` once its request proves a code, or takes its join on a link. A
-/// paired device may pair again, to pin the server's key anew.
-async fn claim(server: &Arc<Server>, key: PublicKey, request: &Request) -> Result<Value, Error> {
-    fn encode(value: impl serde::Serialize) -> Result<Value, Error> {
-        serde_json::to_value(value).map_err(Error::internal)
-    }
-    match request.op.as_str() {
-        PairingPair::NAME => {
-            let op = parse_args::<PairingPair>(&request.args)?;
-            encode(blocking(server, move |server| server.pair(&key, op)).await?)
+/// Lets a device in by an invite's code, or by the member whose link it asks on, and returns the last answer it waits
+/// for with that request's id. Who the device is gets read only once its code is accepted; what `account.ask` reveals
+/// after it fits in the `left` bytes the request left of `STRANGER_BYTES`.
+async fn knock(
+    server: &Arc<Server>,
+    keys: &PublicKeys,
+    request: &Request,
+    left: u64,
+    lines: &mut (impl AsyncBufRead + Unpin),
+    send: &mut (impl AsyncWrite + Unpin),
+    proved: impl FnOnce(),
+) -> (u64, Result<Value, Error>) {
+    let opened = match request.op.as_str() {
+        AccountAsk::NAME => {
+            let asked = async {
+                let op = parse_args::<AccountAsk>(&request.args)?;
+                if server.takes_link(&op.link) {
+                    proved();
+                }
+                let link = op.link;
+                let offered = server.account_ask(keys.clone(), op).await.and_then(encode)?;
+                let told = respond(request.id, Outcome::Ok(offered));
+                send.write_all(told.as_bytes()).await.map_err(Error::internal)?;
+                let Some(revealed) = line_within(lines, left).await else {
+                    return Err(Error::invalid("the device never revealed its number"));
+                };
+                let revealed = serde_json::from_str::<Revealed>(&revealed).map_err(Error::invalid)?;
+                server.account_reveal(&link, revealed).await.and_then(encode)
+            };
+            return (request.id, asked.await);
         }
-        AccountJoin::NAME => {
-            let op = parse_args::<AccountJoin>(&request.args)?;
-            encode(blocking(server, move |server| server.account_join(&key, op)).await?)
-        }
-        _ => Err(Error::Unpaired),
+        _ => parse_args::<PairingPair>(&request.args).and_then(|op| Ok((op.code, server.takes_code(&op.code)?))),
+    };
+    let (code, paired) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return (request.id, Err(error)),
+    };
+    proved();
+    let accepted = respond(request.id, Outcome::from(encode(paired)));
+    if let Err(error) = send.write_all(accepted.as_bytes()).await {
+        return (request.id, Err(Error::internal(error)));
     }
+    let Some(second) = line_within(lines, FRAME_BYTES).await else {
+        return (request.id, Err(Error::invalid("the client never said who it is")));
+    };
+    let request = match parse_request(&second) {
+        Ok(request) if request.op == PairingIntroduce::NAME => request,
+        Ok(request) => return (request.id, Err(Error::Unpaired)),
+        Err((id, error)) => return (id, Err(error)),
+    };
+    let introduced = async {
+        let (op, device) = (parse_args::<PairingIntroduce>(&request.args)?, keys.id());
+        blocking(server, move |server| server.introduce(&device, &code, op)).await.and_then(encode)
+    };
+    (request.id, introduced.await)
 }
 
 /// Runs `work` off the async threads once every `period`, starting now; a run that panics is reported as `name`'s and
@@ -248,12 +360,12 @@ where
             Err(error) => line(&Outcome::Err(Error::invalid(error))),
         },
         Ok(value) => match (request_from(value), peer) {
-            (Ok(request), Peer::Paired(key))
-                if [PairingPair::NAME, AccountJoin::NAME].contains(&request.op.as_str()) =>
-            {
-                respond(request.id, Outcome::from(claim(&server, key, &request).await))
+            (Ok(request), Peer::Paired(keys)) if asks_in(&request) => {
+                let left = STRANGER_BYTES.saturating_sub(first.len() as u64);
+                let (id, answered) = knock(&server, &keys, &request, left, &mut lines, &mut write, || ()).await;
+                respond(id, Outcome::from(answered))
             }
-            (Ok(request), _) => match hello(&server, &request, peer).await {
+            (Ok(request), peer) => match hello(&server, &request, peer).await {
                 Ok(client) => return serve_control(server, request, client, lines, write).await,
                 Err(error) => respond(request.id, Outcome::Err(error)),
             },
@@ -326,6 +438,7 @@ where
     let mut request_line = String::new();
     loop {
         request_line.clear();
+        // A member drives this server anyway, and a cap would keep a removal out once its log outgrew it.
         tokio::select! {
             read = lines.read_line(&mut request_line) => if read.unwrap_or(0) == 0 { break },
             _ = &mut forwarder => break,
@@ -333,6 +446,19 @@ where
         let sent = match parse_request(&request_line) {
             Ok(request) if request.op == SessionPing::NAME => {
                 out.send(respond(request.id, server.handle(&client, &request))).is_ok()
+            }
+            Ok(request) if request.op == AccountAsked::NAME => {
+                let (server, client, answers) = (Arc::clone(&server), client.clone(), out.downgrade());
+                tokio::spawn(async move {
+                    let asked = match parse_args::<AccountAsked>(&request.args) {
+                        Ok(op) => server.account_asked(&client, op).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Some(answers) = answers.upgrade() {
+                        let _client_gone = answers.send(respond(request.id, Outcome::from(asked.and_then(encode))));
+                    }
+                });
+                true
             }
             Ok(request) if WAITING_ON_THE_OS.contains(&request.op.as_str()) => {
                 let (server, client, answers) = (Arc::clone(&server), client.clone(), out.downgrade());

@@ -1,6 +1,23 @@
 {
   "identifier": "ui",
-  "description": "Both UI layers listen to the app's events and run the client app's core.",
+  "description": "Both UI layers listen to the app's events and run the client app's core and the desktop's own commands.",
   "webviews": ["main", "float"],
-  "permissions": ["core:event:default", "octopus:default"]
+  "permissions": [
+    "core:event:default",
+    "octopus:default",
+    "allow-title-bar-double-click",
+    "allow-browser-load",
+    "allow-browser-show-page",
+    "allow-browser-go",
+    "allow-browser-find",
+    "allow-browser-forget",
+    "allow-app-menu",
+    "allow-file-outside",
+    "allow-haptic-alignment",
+    "allow-setup",
+    "allow-setup-retry",
+    "allow-show-playing",
+    "allow-show-spot",
+    "allow-skill-install"
+  ]
 }

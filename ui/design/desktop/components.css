@@ -134,7 +134,7 @@ kbd{font-size:12px;color:var(--faint)}
 .pick .host{color:var(--faint)}
 .pick .host.on{color:var(--text)}
 .pick .host:disabled{opacity:.45;cursor:default}
-.confirm .row{display:flex;gap:7px;justify-content:flex-end}
+.confirm .row{display:flex;flex-wrap:wrap;gap:7px;justify-content:flex-end;white-space:nowrap}
 .err{color:var(--err);font-size:var(--fs-micro)}
 
 /* color matrix: 12 hues across, 4 tones down */
@@ -190,7 +190,7 @@ button.path-field{width:100%;margin:0;cursor:pointer}
 .keytable kbd{font-size:12px;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
 .keytable tr:last-child td{border-bottom:0}
 .client{display:flex;align-items:center;gap:9px;height:var(--hit);padding:0 9px;color:var(--dim);white-space:nowrap}
-.client .mono{font-size:12px;color:var(--faint)}
+.client .mono{font-size:12px;color:var(--faint);overflow:hidden;text-overflow:ellipsis}
 .client .mini{margin-left:auto;width:auto;padding:0 7px;font-size:var(--fs-micro);color:var(--faint)}
 .client .mini:hover{color:var(--err);background:color-mix(in srgb,var(--err) 10%,transparent)}
 .code{margin:4px 4px 7px;padding:11px;border-radius:var(--r1);background:var(--bg);border:1px solid var(--line);text-align:center}
@@ -198,8 +198,10 @@ button.path-field{width:100%;margin:0;cursor:pointer}
 .code .qr svg{display:block;width:100%;height:auto}
 .code .digits{font:600 14px/1.5 var(--mono);letter-spacing:.08em;color:var(--text);user-select:text}
 .code .exp{font-size:var(--fs-micro);color:var(--faint);margin-top:4px}
+.code .row{display:flex;gap:7px;justify-content:center;margin-top:9px}
+.dialog .fact{color:var(--dim);font-size:var(--fs-small)}
 .confirm{margin:4px;padding:9px;border-radius:var(--r1);background:color-mix(in srgb,var(--err) 6%,transparent);border:1px solid color-mix(in srgb,var(--err) 25%,transparent);color:var(--dim);font-size:var(--fs-micro);display:flex;flex-direction:column;gap:9px}
-.confirm .row .btn{height:24px;font-size:var(--fs-micro)}
+.confirm .row .btn{height:24px;padding:0 9px;font-size:var(--fs-micro)}
 .btn.danger{color:var(--err);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--err) 35%,transparent);background:color-mix(in srgb,var(--err) 8%,transparent)}
 .toast{position:absolute;left:0;right:0;bottom:57px;width:fit-content;margin:0 auto;background:var(--raised);border:1px solid var(--line2);border-radius:var(--r2);padding:7px 11px;font-size:var(--fs-micro);color:var(--dim);box-shadow:0 13px 33px -9px var(--shadow);white-space:nowrap;max-width:calc(100% - 2 * var(--s3));overflow:hidden;text-overflow:ellipsis;opacity:0;transition:opacity var(--t-hover);pointer-events:none;z-index:6}
 .toast.on{opacity:1}

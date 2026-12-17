@@ -44,29 +44,7 @@ macro_rules! app_commands {
     };
 }
 
-app_commands![
-    title_bar_double_click,
-    browser_load,
-    browser_show_page,
-    browser_go,
-    browser_find,
-    browser_forget,
-    app_menu,
-    file_outside,
-    haptic_alignment,
-    setup,
-    setup_retry,
-    show_playing,
-    show_scene,
-    show_app,
-    show_drive,
-    show_spot,
-    show_ready,
-    show_cursor,
-    show_alert,
-    show_skip,
-    skill_install,
-];
+include!("../app_commands.rs");
 
 /// Writes the octopus skill for the user's Claude Code, returning where.
 pub struct Skill(pub fn() -> anyhow::Result<PathBuf>);
@@ -193,8 +171,19 @@ mod tests {
         for webview in [&base, &float] {
             assert_eq!(invoke(webview, "plugin:octopus|auto_color", name.clone()), Ok(()), "{}", webview.label());
         }
-        let refused = invoke(&layer("browser-0"), "plugin:octopus|auto_color", name);
+        let (page, show) = (layer("browser-0"), layer("show-0"));
+        let refused = invoke(&page, "plugin:octopus|auto_color", name);
         assert!(refused.is_err_and(|refusal| refusal.contains("not allowed")), "a browser page reaches no command");
+        // This app handles none of them, so one that is let through is not found.
+        let allowed = |webview, command| {
+            let refusal = invoke(webview, command, serde_json::json!({})).expect_err("no handler");
+            !refusal.contains("not allowed")
+        };
+        for command in super::COMMANDS {
+            assert!(!allowed(&page, command), "a browser page reaches {command}");
+            assert!(allowed(&base, command) != allowed(&show, command), "{command} is one UI's alone");
+            assert_eq!(allowed(&base, command), allowed(&float, command), "{command}");
+        }
         let closed = invoke(&base, "plugin:window|close", serde_json::json!({}));
         assert!(closed.is_err_and(|refusal| refusal.contains("not allowed")), "the window's own commands stay shut");
         let file = invoke(&base, "plugin:opener|open_url", serde_json::json!({ "url": "file:///etc/hosts" }));

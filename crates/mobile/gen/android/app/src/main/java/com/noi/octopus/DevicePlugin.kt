@@ -43,7 +43,7 @@ private const val MICROPHONE = "microphone"
 
 @InvokeArg
 class Keep {
-    lateinit var pkcs8: String
+    lateinit var seeds: String
 }
 
 @InvokeArg
@@ -82,19 +82,19 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /** Outside backups, which would carry the sealed key to a device whose Keystore cannot open it. */
-    private val sealed = File(activity.noBackupFilesDir, "device.key.sealed")
+    private val sealed = File(activity.noBackupFilesDir, "device-2.key.sealed")
 
     @Command
     fun kept(invoke: Invoke) {
         val kept = JSObject()
-        if (sealed.exists()) kept.put("pkcs8", Base64.encodeToString(open(sealed.readBytes()), Base64.NO_WRAP))
+        if (sealed.exists()) kept.put("seeds", Base64.encodeToString(open(sealed.readBytes()), Base64.NO_WRAP))
         invoke.resolve(kept)
     }
 
     @Command
     fun keep(invoke: Invoke) {
-        val pkcs8 = Base64.decode(invoke.parseArgs(Keep::class.java).pkcs8, Base64.NO_WRAP)
-        sealed.writeBytes(seal(pkcs8))
+        val seeds = Base64.decode(invoke.parseArgs(Keep::class.java).seeds, Base64.NO_WRAP)
+        sealed.writeBytes(seal(seeds))
         invoke.resolve()
     }
 

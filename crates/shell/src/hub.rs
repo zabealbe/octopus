@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use octopus_client::cache::{Cache, PushEffect};
+use octopus_client::linking::{self, Asked};
 use octopus_client::servers::{self, Address, Config, Server, Servers};
-use octopus_client::{CallError, Connection, Identity};
-use octopus_proto::account::{Account, Change, Link as AccountLink};
-use octopus_proto::device::PublicKey;
+use octopus_client::{CallError, Connection, Identity, Reached, removal};
+use octopus_proto::device::DeviceId;
 use octopus_proto::ops::{Revised, SessionSync, TaskFocus, WorkspaceRename, WorkspaceSetColor};
-use octopus_proto::pairing::Invite;
-use octopus_proto::settings::{Current, Settings};
+use octopus_proto::pairing::{Invite, Link as AccountLink, Secret};
+use octopus_proto::settings::Current;
 use octopus_proto::types::{Color, Listening, LockHolder, Task, Workspace, WorkspaceId};
 use octopus_proto::{Event, Op, Push, now};
 use serde::Serialize;
@@ -35,6 +35,8 @@ const RECONNECT: Duration = Duration::from_secs(1);
 const RESUME_PATIENCE: Duration = Duration::from_secs(2);
 /// How long a resume, or a call made while its server reconnects, waits for the connection.
 const RECONNECT_PATIENCE: Duration = Duration::from_secs(3);
+/// How often a server the account forgot is dialled again until it is told.
+const SEVER_RETRY: Duration = Duration::from_secs(30);
 /// How often a server's chip and status bar pick up its connection's newest round trip.
 const RTT_REFRESH: Duration = Duration::from_secs(2);
 const MODEL_FRAME: Duration = Duration::from_millis(16);
@@ -47,14 +49,16 @@ pub(crate) struct ServerView {
     pub label: String,
     /// The relay a remote server is dialled through; none for a server on the local socket.
     pub relay: Option<String>,
-    /// The key a remote server is pinned by, in hex; none for a server on the local socket.
-    pub key: Option<String>,
+    /// The id a remote server is pinned by, in hex; none for a server on the local socket.
+    pub id: Option<String>,
     pub reachable: bool,
     /// When `reachable` last changed, in milliseconds since 1970.
     pub since: i64,
     /// The round trip of the connection's newest heartbeat.
     pub rtt_ms: Option<u32>,
     pub problem: Option<String>,
+    /// How many changes to the accounts it trusts the server told of while this client was connected to it.
+    pub accounts_changes: u32,
 }
 
 /// This client's account as the window shows it.
@@ -62,6 +66,10 @@ pub(crate) struct ServerView {
 pub(crate) struct AccountView {
     /// The first eight hex digits of the account's id.
     pub id: String,
+    /// This client's device id, which every server it is paired with knows it by; a new one after it leaves, starts
+    /// over or joins another account.
+    #[ts(type = "string")]
+    pub device: DeviceId,
     /// Whether the account still holds this client.
     pub member: bool,
     pub devices: Vec<DeviceView>,
@@ -71,10 +79,41 @@ pub(crate) struct AccountView {
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 pub(crate) struct DeviceView {
     pub name: String,
-    /// The device's key, in hex.
-    pub key: String,
+    /// The device's id, in hex.
+    pub id: String,
     /// Whether it is this client.
     pub this: bool,
+}
+
+/// The link this client has open, and the device that asked on it once the two traded numbers.
+#[derive(Clone)]
+struct Linking {
+    secret: Secret,
+    connection: Arc<Connection>,
+    asked: Option<Asked>,
+}
+
+/// A device that asks to be let in on this client's link.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+pub(crate) struct AskingView {
+    pub name: String,
+    /// The six digits the asking device shows too.
+    pub number: String,
+}
+
+/// An account that let this client in, which it has not joined yet.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+pub(crate) struct LetInView {
+    /// The first eight hex digits of the account's id.
+    pub id: String,
+    pub devices: Vec<String>,
+    pub servers: Vec<String>,
+}
+
+/// This client's way into another account: asking on a link, then let in until it joins or turns the account down.
+enum Joining {
+    Asking(linking::Asking),
+    LetIn(linking::LetIn),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -101,6 +140,7 @@ struct Link {
     since: i64,
     /// When the link last lost a connection it held, on a clock that only moves forward.
     dropped: Option<tokio::time::Instant>,
+    accounts_changes: u32,
     resyncs: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
     supervisor: tauri::async_runtime::JoinHandle<()>,
 }
@@ -162,6 +202,8 @@ pub struct Hub {
     /// Counts the connections made, so a wait for one misses none; bumped with the state unlocked, which its waits read.
     connections: watch::Sender<u64>,
     microphone: Arc<Microphone>,
+    linking: Mutex<Option<Linking>>,
+    joining: Mutex<Option<Joining>>,
 }
 
 impl Hub {
@@ -199,11 +241,14 @@ impl Hub {
             files_changed: Notify::new(),
             dials: watch::Sender::new(0),
             connections: watch::Sender::new(0),
+            linking: Mutex::default(),
+            joining: Mutex::default(),
         });
         tauri::async_runtime::spawn(Arc::clone(&hub).emit_models());
         tauri::async_runtime::spawn(Arc::clone(&hub).emit_servers());
         tauri::async_runtime::spawn(Arc::clone(&hub).emit_files_changed());
         tauri::async_runtime::spawn(Arc::clone(&hub).follow_account());
+        tauri::async_runtime::spawn(Arc::clone(&hub).sever_forgotten());
         for server in servers.reachable(&hub.me) {
             hub.supervise(server);
         }
@@ -227,6 +272,21 @@ impl Hub {
                         eprintln!("octopus app: sync the account: {error:#}");
                     }
                 });
+            }
+        }
+    }
+
+    /// Tells each server the account forgot to stop trusting it, as the account changes and again every
+    /// `SEVER_RETRY` while one has not been told.
+    async fn sever_forgotten(self: Arc<Self>) {
+        let mut changes = self.me.account.changes();
+        loop {
+            for problem in servers::sever_forgotten(&self.me).await {
+                eprintln!("octopus app: tell a forgotten server: {problem}");
+            }
+            let changed = tokio::time::timeout(SEVER_RETRY, changes.changed()).await;
+            if matches!(changed, Ok(Err(_))) {
+                return;
             }
         }
     }
@@ -298,15 +358,15 @@ impl Hub {
 
     pub(crate) fn account(&self) -> AccountView {
         let state = self.me.account.state();
-        let me = self.me.key.public();
+        let me = self.me.key().id();
         let mut devices: Vec<DeviceView> = state
             .members
             .iter()
-            .map(|member| DeviceView { name: member.name.clone(), key: member.key.hex(), this: member.key == me })
+            .map(|member| DeviceView { name: member.name.clone(), id: member.id.hex(), this: member.id == me })
             .collect();
         devices.sort_by_key(|device| !device.this);
         let (id, settings) = (self.me.account.account().id().short(), self.me.account.settings().current());
-        AccountView { id, member: state.is_member(&me), devices, settings }
+        AccountView { id, device: me, member: state.is_member(&me), devices, settings }
     }
 
     /// A link that goes aborts its supervisor at its next await, so a step it already started may find its link gone.
@@ -335,7 +395,16 @@ impl Hub {
         });
         state.links.insert(
             name,
-            Link { address, connection: None, problem: None, since: now(), dropped: None, resyncs, supervisor },
+            Link {
+                address,
+                connection: None,
+                problem: None,
+                since: now(),
+                dropped: None,
+                accounts_changes: 0,
+                resyncs,
+                supervisor,
+            },
         );
         self.servers_changed.notify_one();
     }
@@ -351,7 +420,7 @@ impl Hub {
 
     /// Runs one connection until it ends, keeping the server's cache current, and resolves to why it closed.
     async fn session(
-        &self,
+        self: &Arc<Self>,
         server: &Server,
         asked: &mut mpsc::UnboundedReceiver<oneshot::Sender<Result<(), String>>>,
         dials: &mut watch::Receiver<u64>,
@@ -371,12 +440,18 @@ impl Hub {
         let mut refresh = tokio::time::interval(RTT_REFRESH);
         loop {
             tokio::select! {
-                closed = connection.closed() => return Ok(closed),
+                closed = connection.closed() => {
+                    if connection.closed_unpaired() {
+                        self.hear_removal(server).await?;
+                    }
+                    return Ok(closed);
+                }
                 push = pushes.recv() => match push {
-                    Ok(Push { event: Event::AccountUpdated { account }, .. })
-                        if account == self.me.account.account().id() =>
-                    {
-                        connection.sync_account(&self.me).await?
+                    Ok(Push { event: Event::AccountUpdated { account }, .. }) => {
+                        self.count_accounts_change(&server.name);
+                        if account == self.me.account.account().id() {
+                            connection.sync_account(&self.me).await?;
+                        }
                     }
                     Ok(push) => self.apply(&server.name, push),
                     Err(RecvError::Lagged(_)) => self.resync(&server.name, &connection).await?,
@@ -391,6 +466,22 @@ impl Hub {
                 }
             }
         }
+    }
+
+    fn count_accounts_change(&self, server: &str) {
+        if let Some(link) = lock(&self.state).links.get_mut(server) {
+            link.accounts_changes += 1;
+            self.servers_changed.notify_one();
+        }
+    }
+
+    /// Dials a server that turned this device away once more before it shows as unreachable: a server holding this
+    /// device's removal hands it over, and the account's servers go at once.
+    async fn hear_removal(self: &Arc<Self>, server: &Server) -> anyhow::Result<()> {
+        if Connection::connect(&server.address, &self.me).await.is_err() {
+            self.reconcile()?;
+        }
+        Ok(())
     }
 
     async fn resync(&self, server: &str, connection: &Arc<Connection>) -> anyhow::Result<()> {
@@ -459,13 +550,13 @@ impl Hub {
         self.model_changed.notify_one();
     }
 
-    /// The name this client lists the server pinned to `key` under, if it lists one.
-    pub fn listed_as(&self, key: &PublicKey) -> Option<String> {
+    /// The name this client lists the server pinned to `id` under, if it lists one.
+    pub fn listed_as(&self, id: &DeviceId) -> Option<String> {
         let state = lock(&self.state);
         state
             .links
             .iter()
-            .find(|(_, link)| matches!(&link.address, Address::Remote { key: listed, .. } if listed == key))
+            .find(|(_, link)| matches!(&link.address, Address::Remote { id: listed, .. } if listed == id))
             .map(|(name, _)| name.clone())
     }
 
@@ -473,7 +564,7 @@ impl Hub {
     pub async fn pair(self: &Arc<Self>, invite: &Invite) -> anyhow::Result<String> {
         let server = servers::pair(invite, &self.me).await?;
         self.reconcile()?;
-        Ok(self.listed_as(&invite.server).unwrap_or(server.name))
+        Ok(self.listed_as(&invite.reach.server).unwrap_or(server.name))
     }
 
     /// Renames the server on this machine's list or in the account, and reaches it afresh under that name.
@@ -482,13 +573,14 @@ impl Hub {
         self.reconcile()
     }
 
-    pub(crate) fn forget_server(self: &Arc<Self>, server: &str) -> anyhow::Result<()> {
-        servers::forget(&self.config, &self.me, server)?;
+    /// Removes the server from the account and tells it to stop trusting the account, now or once it answers.
+    pub(crate) async fn forget_server(self: &Arc<Self>, server: &str) -> anyhow::Result<()> {
+        servers::forget(&self.config, &self.me, server).await?;
         self.reconcile()
     }
 
     /// A fresh link to this account, held by the server on this machine when it is reached, else by the first one
-    /// reached.
+    /// reached, in place of any this client made before.
     pub(crate) async fn link(&self) -> anyhow::Result<(AccountLink, i64)> {
         let connection = lock(&self.state)
             .links
@@ -497,25 +589,124 @@ impl Hub {
             .min_by_key(|(_, remote)| *remote)
             .map(|(connection, _)| connection)
             .ok_or_else(|| anyhow::anyhow!("no server is reachable to hold the link"))?;
-        let (invite, secret, expires_at) = self.me.account.update(|kept| Ok(kept.account.invite(&self.me.key)))?;
-        connection.sync_account(&self.me).await?;
-        let server = connection.server();
-        let account = self.me.account.account().id();
-        Ok((AccountLink { server: server.key, relay: server.relay.clone(), account, invite, secret }, expires_at))
+        let (link, expires_at) = linking::open_link(&connection, &self.me).await?;
+        *lock(&self.linking) = Some(Linking { secret: link.secret, connection, asked: None });
+        Ok((link, expires_at))
     }
 
-    pub(crate) fn remove_device(&self, key: &str) -> anyhow::Result<()> {
+    fn linking(&self) -> anyhow::Result<Linking> {
+        lock(&self.linking).clone().ok_or_else(|| anyhow::anyhow!("this client has no link open"))
+    }
+
+    /// Waits for a device to ask on the link this client made and trades numbers with it, resolving to it, or to none
+    /// once the link ends.
+    pub(crate) async fn asked(&self) -> anyhow::Result<Option<AskingView>> {
+        let Linking { secret, connection, .. } = self.linking()?;
+        let Some(asked) = linking::asked(&connection, &secret).await? else { return Ok(None) };
+        let view = AskingView { name: asked.name.clone(), number: asked.number.clone() };
+        let mut linking = lock(&self.linking);
+        let Some(open) = linking.as_mut().filter(|open| open.secret == secret) else { return Ok(None) };
+        open.asked = Some(asked);
+        Ok(Some(view))
+    }
+
+    /// Lets in the device that asked on this client's link, or declines it. Either way the link ends.
+    pub(crate) async fn answer(&self, approve: bool) -> anyhow::Result<()> {
+        let Linking { secret, connection, asked } = self.linking()?;
+        *lock(&self.linking) = None;
+        if !approve {
+            return Ok(linking::refuse(&connection, &secret).await?);
+        }
+        let asked = asked.ok_or_else(|| anyhow::anyhow!("no device has asked on this link yet"))?;
+        linking::admit(&connection, &self.me, &secret, asked).await
+    }
+
+    /// Asks on `link` as the new device this client would become, resolving to the six digits both devices show.
+    pub async fn ask_in(&self, link: &AccountLink) -> anyhow::Result<String> {
+        let asking = linking::ask_in(link, &self.me).await?;
+        let number = asking.number.clone();
+        *lock(&self.joining) = Some(Joining::Asking(asking));
+        Ok(number)
+    }
+
+    /// Waits for the device that made the link to let this client in, resolving to the account it may then join.
+    pub(crate) async fn answered(&self) -> anyhow::Result<LetInView> {
+        let Some(Joining::Asking(asking)) = lock(&self.joining).take() else {
+            anyhow::bail!("this client asks on no link");
+        };
+        let let_in = asking.answered().await?;
+        let state = let_in.account.state();
+        let view = LetInView {
+            id: let_in.account.id().short(),
+            devices: state.members.iter().map(|member| member.name.clone()).collect(),
+            servers: state.servers.iter().map(|server| server.name.clone()).collect(),
+        };
+        *lock(&self.joining) = Some(Joining::LetIn(let_in));
+        Ok(view)
+    }
+
+    fn take_let_in(&self) -> anyhow::Result<linking::LetIn> {
+        match lock(&self.joining).take() {
+            Some(Joining::LetIn(let_in)) => Ok(let_in),
+            _ => anyhow::bail!("no account has let this client in"),
+        }
+    }
+
+    /// Joins the account that let this client in, as the new device it asked as.
+    pub async fn join(self: &Arc<Self>) -> anyhow::Result<()> {
+        let let_in = self.take_let_in()?;
+        let untold = linking::join(let_in, &self.me, &self.reached()).await?;
+        self.report_untold("left the account here", untold);
+        self.reconcile()
+    }
+
+    /// Shows the user each server that could not be told what this client `did`; each hears it from another device.
+    fn report_untold(&self, did: &str, untold: Vec<String>) {
+        let ui = self.app.state::<Arc<UiStore>>();
+        for server in untold {
+            ui.report(format!("{did}, but could not tell {server}"));
+        }
+    }
+
+    /// Turns down the account that let this client in; a client still asking stops.
+    pub(crate) async fn turn_down(&self) -> anyhow::Result<()> {
+        let joining = lock(&self.joining).take();
+        match joining {
+            Some(Joining::LetIn(let_in)) => linking::turn_down(let_in, &self.me).await,
+            Some(Joining::Asking(_)) | None => Ok(()),
+        }
+    }
+
+    fn member(&self, device: &str) -> anyhow::Result<DeviceId> {
         let state = self.me.account.state();
-        let member = state.members.iter().find(|member| member.key.hex() == key);
-        let member = member.ok_or_else(|| anyhow::anyhow!("no device {key} in this account"))?;
-        self.me.account.append(&self.me.key, Change::Remove { device: member.key })
+        let member = state.members.iter().find(|member| member.id.hex() == device);
+        member.map(|member| member.id).ok_or_else(|| anyhow::anyhow!("no device {device} in this account"))
     }
 
-    /// Moves this client to a fresh account of its own, with the servers of the one it leaves or with none.
-    pub(crate) fn start_afresh(&self, keep_servers: bool) -> anyhow::Result<()> {
-        let fresh = Account::fresh(self.me.key.public());
-        let settings = Settings::new(fresh.id());
-        self.me.account.move_to(&self.me.key, fresh, &settings, &self.me.name(), keep_servers)
+    /// Every server connected now.
+    fn reached(&self) -> Vec<Reached> {
+        let state = lock(&self.state);
+        state.links.iter().filter_map(|(name, link)| Some((name.clone(), link.connection.clone()?))).collect()
+    }
+
+    /// Removes the device from the account, telling every connected server.
+    pub(crate) async fn remove_device(&self, device: &str) -> anyhow::Result<()> {
+        let untold = removal::remove(&self.me, self.member(device)?, &self.reached()).await?;
+        self.report_untold("removed the device", untold);
+        Ok(())
+    }
+
+    /// Leaves the account, telling every connected server, and starts over as a new device with no servers.
+    pub(crate) async fn leave(self: &Arc<Self>) -> anyhow::Result<()> {
+        let untold = removal::leave(&self.me, &self.reached()).await?;
+        self.report_untold("left the account", untold);
+        self.reconcile()
+    }
+
+    /// Starts over as a new device in a fresh account with no servers, as a removed client does.
+    pub(crate) fn start_over(self: &Arc<Self>) -> anyhow::Result<()> {
+        removal::start_over(&self.me)?;
+        self.reconcile()
     }
 
     /// Renames the section's workspace on every server of the section, refusing before any rename when a server
@@ -608,10 +799,10 @@ impl Hub {
         self.until_reachable(&dropped, tokio::time::Instant::now() + RECONNECT_PATIENCE).await;
     }
 
-    /// The key of a server on another machine, where its loopback is not this client's.
-    pub fn key_elsewhere(&self, server: &str) -> Option<PublicKey> {
+    /// The id of a server on another machine, where its loopback is not this client's.
+    pub fn id_elsewhere(&self, server: &str) -> Option<DeviceId> {
         match &lock(&self.state).links.get(server)?.address {
-            Address::Remote { key, .. } => Some(*key),
+            Address::Remote { id, .. } => Some(*id),
             Address::Local { .. } => None,
         }
     }
@@ -659,15 +850,15 @@ impl Hub {
             .links
             .iter()
             .map(|(name, link)| {
-                let (relay, key) = match &link.address {
+                let (relay, id) = match &link.address {
                     Address::Local { .. } => (None, None),
-                    Address::Remote { relay, key } => (Some(relay.to_string()), Some(key.hex())),
+                    Address::Remote { relay, id, .. } => (Some(relay.to_string()), Some(id.hex())),
                 };
                 ServerView {
                     name: name.clone(),
                     label: state.label(name).to_string(),
                     relay,
-                    key,
+                    id,
                     reachable: link.reachable(),
                     since: link.since,
                     rtt_ms: link
@@ -676,6 +867,7 @@ impl Hub {
                         .and_then(|connection| connection.rtt())
                         .map(|rtt| saturate(rtt.as_millis())),
                     problem: link.problem.clone(),
+                    accounts_changes: link.accounts_changes,
                 }
             })
             .collect()

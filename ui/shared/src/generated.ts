@@ -30,7 +30,7 @@ export type Panel = { id: PtyId, name: string, running: boolean, lock_holder: Lo
 
 export type Listening = "no" | "yes" | "no_microphone";
 
-export type LockHolder = { name: string, key: string | null, };
+export type LockHolder = { name: string, device: string | null, };
 
 export type BrowserPanel = { panel: BrowserId, 
 /**
@@ -138,11 +138,7 @@ export type PairedClient = {
 /**
  * The name the device last gave, else the one its account gives it.
  */
-name: string, 
-/**
- * The device's key, which is who it is.
- */
-key: string, 
+name: string, id: string, 
 /**
  * Whether this server runs on the device's machine, which reaches it over its local socket.
  */
@@ -166,19 +162,36 @@ export type AccountView = {
  */
 id: string, 
 /**
+ * This client's device id, which every server it is paired with knows it by; a new one after it leaves, starts
+ * over or joins another account.
+ */
+device: string, 
+/**
  * Whether the account still holds this client.
  */
 member: boolean, devices: Array<DeviceView>, settings: Current, };
 
 export type DeviceView = { name: string, 
 /**
- * The device's key, in hex.
+ * The device's id, in hex.
  */
-key: string, 
+id: string, 
 /**
  * Whether it is this client.
  */
 this: boolean, };
+
+export type AskingView = { name: string, 
+/**
+ * The six digits the asking device shows too.
+ */
+number: string, };
+
+export type LetInView = { 
+/**
+ * The first eight hex digits of the account's id.
+ */
+id: string, devices: Array<string>, servers: Array<string>, };
 
 export type TaskRef = { server: string, task: TaskId, };
 
@@ -250,9 +263,9 @@ label: string,
  */
 relay: string | null, 
 /**
- * The key a remote server is pinned by, in hex; none for a server on the local socket.
+ * The id a remote server is pinned by, in hex; none for a server on the local socket.
  */
-key: string | null, reachable: boolean, 
+id: string | null, reachable: boolean, 
 /**
  * When `reachable` last changed, in milliseconds since 1970.
  */
@@ -260,7 +273,11 @@ since: number,
 /**
  * The round trip of the connection's newest heartbeat.
  */
-rtt_ms: number | null, problem: string | null, };
+rtt_ms: number | null, problem: string | null, 
+/**
+ * How many changes to the accounts it trusts the server told of while this client was connected to it.
+ */
+accounts_changes: number, };
 
 export type Model = { 
 /**
@@ -345,11 +362,7 @@ export type Boot = {
 /**
  * This client's name, which the server on its local socket knows it by.
  */
-me: string, 
-/**
- * This client's device key, which every server it is paired with knows it by.
- */
-key: string, account: AccountView, servers: Array<ServerView>, model: Model, ui: Ui, 
+me: string, account: AccountView, servers: Array<ServerView>, model: Model, ui: Ui, 
 /**
  * The version of the binary this window runs in.
  */
@@ -413,6 +426,6 @@ export const TERM_HISTORY_LINES = 10000 as const;
 
 export const HOLDER_GRACE_MS = 10000 as const;
 
-export const COMMANDS = ["boot","ready","ui_act","quit","server_pair","server_offer","server_accounts","server_revoke","account_link","account_join","settings_set","account_remove","account_leave","account_start_over","servers_refresh","server_rename","server_forget","workspace_add","workspace_remove","section_rename","section_color","auto_color","task_focus","task_resume","task_move","task_set_parent","task_set_workspace","task_rename","task_archive","task_create","folder_get","harness_check","harness_list","term_attach","term_input","term_detach","term_open","term_install_microphone","term_close","term_claim","term_take_lock","term_resize","browser_open","browser_close","browser_move","file_list","file_root_url","file_write","file_create","file_move","file_copy","file_delete","file_upload","file_upload_content","file_search"] as const;
+export const COMMANDS = ["boot","ready","ui_act","quit","server_pair","server_offer","server_accounts","account_link","account_asked","account_answer","account_ask","account_answered","account_join","account_turn_down","settings_set","account_remove","account_leave","account_start_over","servers_refresh","server_rename","server_forget","workspace_add","workspace_remove","section_rename","section_color","auto_color","task_focus","task_resume","task_move","task_set_parent","task_set_workspace","task_rename","task_archive","task_create","folder_get","harness_check","harness_list","term_attach","term_input","term_detach","term_open","term_install_microphone","term_close","term_claim","term_take_lock","term_resize","browser_open","browser_close","browser_move","file_list","file_root_url","file_write","file_create","file_move","file_copy","file_delete","file_upload","file_upload_content","file_search"] as const;
 
 export const EVENTS = {"account":"account","browserDownloaded":"browser_downloaded","browserFailed":"browser_failed","browserHeld":"browser_held","browserOpened":"browser_opened","browserPaged":"browser_paged","fileDrag":"file-drag","filesChanged":"files_changed","microphoneDenied":"microphone_denied","model":"model","servers":"servers","ui":"ui","windowFocused":"window-focused","windowShown":"window-shown"} as const;

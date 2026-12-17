@@ -4,7 +4,7 @@ use std::fmt;
 
 use octopus_proto::Error;
 use octopus_proto::account::{self, NAME_CHARS};
-use octopus_proto::device::PublicKey;
+use octopus_proto::device::DeviceId;
 
 use crate::{Server, lock, now, report};
 
@@ -13,7 +13,7 @@ use crate::{Server, lock, now, report};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Client {
     Local(String),
-    Paired(PublicKey),
+    Paired(DeviceId),
 }
 
 impl fmt::Display for Client {

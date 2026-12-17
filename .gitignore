@@ -1,5 +1,6 @@
 /target
 /crates/desktop/gen
+/crates/desktop/permissions
 /crates/mobile/gen/schemas
 /crates/shell/permissions
 /ui/**/node_modules

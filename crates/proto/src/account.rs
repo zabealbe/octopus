@@ -1,40 +1,39 @@
-//! An account: the devices that vouch for each other, kept as a log of signed entries every device and trusting
-//! server merges. Merging is a union, so every holder of the same entries reads the same members and servers.
+//! An account: equal devices, their shared server list, held as one log of signed changes. Every holder keeps its own
+//! copy and takes entries in the order they reach it, each only from a device in its copy when it arrives, so a
+//! removal wins wherever it lands first.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
-use iroh::SecretKey;
-use ring::digest::{SHA256, digest};
-use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use aws_lc_rs::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
 
-use crate::device::{DeviceKey, PublicKey};
-use crate::remote::{self, RelayUrl};
+use crate::device::{DeviceId, DeviceKey, PublicKeys, Signature};
+use crate::remote::{EndpointId, RelayUrl};
 use crate::schema::{Shape, arg_shape, spelled};
 
-/// How long an invite stays open after it is appended.
-pub const INVITE_LIFETIME_MS: i64 = 10 * 60 * 1000;
-/// A log past this many entries is refused, which bounds what a peer can make a server hold.
-pub const MAX_ENTRIES: usize = 4096;
-/// How far past the merging device's clock an entry may be timed; a later one is refused.
+/// How many entries besides removals one device keeps in a log, so no device fills it for the others.
+pub const DEVICE_ENTRIES: usize = 512;
+/// How far past the merging peer's clock an entry may be timed; a later one is refused.
 pub const MAX_CLOCK_AHEAD_MS: i64 = 24 * 60 * 60 * 1000;
 /// A device's name is one line of at most this many characters, so it reads whole wherever a device is listed.
 pub const NAME_CHARS: usize = 64;
+/// The longest relay URL an entry lists a server at.
+const RELAY_CHARS: usize = 256;
 const ID_LABEL: &[u8] = b"octopus account";
 const ENTRY_LABEL: &[u8] = b"octopus account entry";
-const JOIN_LABEL: &[u8] = b"octopus account join";
-const NONCE_BYTES: usize = 16;
+const CONSENT_LABEL: &[u8] = b"octopus account consent";
 
-/// A SHA-256, spelled in hex: an account's id, or an entry's hash.
+/// 32 bytes spelled in hex: an account's id, an entry's id, or a link's id, proof or random number.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Digest([u8; 32]);
+pub struct Digest(pub(crate) [u8; 32]);
 
 pub type AccountId = Digest;
 
 impl Digest {
-    fn of(parts: &[&[u8]]) -> Self {
+    pub(crate) fn of(parts: &[&[u8]]) -> Self {
         let bytes = digest(&SHA256, &parts.concat());
         Self(bytes.as_ref().try_into().expect("a SHA-256 is 32 bytes"))
     }
@@ -70,75 +69,60 @@ impl FromStr for Digest {
     }
 }
 
-spelled!(Digest, Link);
-arg_shape!(Shape::Text => Digest, Account, Signed, Link);
-
-/// An ed25519 signature, spelled in hex.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Signature(pub(crate) iroh::Signature);
-
-impl fmt::Debug for Signature {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&hex::encode(self.0.to_bytes()))
-    }
-}
-
-impl Serialize for Signature {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(self.0.to_bytes()))
-    }
-}
-
-impl<'de> Deserialize<'de> for Signature {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = hex::decode(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)?;
-        let bytes = bytes.try_into().map_err(|_| serde::de::Error::custom("a signature is 64 bytes"))?;
-        Ok(Self(iroh::Signature::from_bytes(&bytes)))
-    }
-}
+spelled!(Digest);
+arg_shape!(Shape::Text => Digest, Account, Signed, Holds);
+arg_shape!(Shape::Nullable { value: Box::new(Shape::Text), none: "decline the device" } => Option<Signed>);
+arg_shape!(Shape::Nullable { value: Box::new(Shape::Text), none: "wait for a device to ask" } => Option<Digest>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    /// One place in the account for whoever holds the secret of `key`, until `expires_at`.
-    Invite {
-        key: PublicKey,
-        expires_at: i64,
-    },
-    /// The appending device takes the place of the invite whose key is `invite`; `proof` is that key's signature.
-    Join {
-        invite: PublicKey,
+    /// Lets a device in under its first name; `consent` is the device's own signature of `consent_claim`.
+    Admit {
+        device: PublicKeys,
         name: String,
-        proof: Signature,
+        consent: Signature,
     },
+    /// Puts a device out for good, the appending device included.
     Remove {
-        device: PublicKey,
-    },
-    /// The appending device removes itself for the account `to`.
-    Leave {
-        to: AccountId,
+        device: DeviceId,
     },
     /// The appending device's name.
     Name {
         name: String,
     },
-    /// A server the account reaches, under a name; `host` is the device on whose machine it runs, or null.
+    /// Lists a server, or lists it anew; `host` is the device on whose machine it runs, or null.
     ListServer {
-        server: PublicKey,
+        server: DeviceId,
+        endpoint: EndpointId,
         relay: RelayUrl,
         name: String,
-        host: Option<PublicKey>,
+        host: Option<DeviceId>,
     },
     ForgetServer {
-        server: PublicKey,
+        server: DeviceId,
     },
+}
+
+impl Change {
+    /// Refuses a name that does not read whole in one line, and a relay URL longer than any relay's.
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Admit { name, .. } | Self::Name { name } | Self::ListServer { name, .. } if !is_name(name) => {
+                Err(format!("a name is 1 to {NAME_CHARS} characters with no control characters"))
+            }
+            Self::ListServer { relay, .. } if relay.as_str().len() > RELAY_CHARS => {
+                Err(format!("a relay URL is at most {RELAY_CHARS} characters"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    /// The entries its device knew of with none after them.
-    pub parents: Vec<Digest>,
+    pub account: AccountId,
     /// When it was appended, in milliseconds since 1970.
     pub at: i64,
     pub change: Change,
@@ -148,584 +132,350 @@ pub struct Entry {
 #[serde(deny_unknown_fields)]
 pub struct Signed {
     pub entry: Entry,
-    pub by: PublicKey,
+    pub by: DeviceId,
     pub signature: Signature,
 }
 
 impl Signed {
-    pub fn hash(&self) -> Digest {
-        Digest::of(&[&serde_json::to_vec(self).expect("an entry serializes")])
+    /// What names the entry among others: its device and its content.
+    pub fn id(&self) -> Digest {
+        Digest::of(&[self.by.as_bytes(), &serde_json::to_vec(&self.entry).expect("an entry serializes")])
+    }
+
+    fn signs(&self, keys: &PublicKeys) -> bool {
+        keys.verify(&entry_claim(&self.entry), &self.signature)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
-    pub creator: PublicKey,
+    pub creator: PublicKeys,
     /// Hex; empty for a device's first account.
     pub nonce: String,
+    /// In the order this holder took them.
     pub entries: Vec<Signed>,
+}
+
+/// What one holder of an account holds, so another sends it only what it lacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Holds {
+    /// The log's entries, by id.
+    pub entries: Vec<Digest>,
+    /// The settings' values, by hash.
+    pub sets: Vec<Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
-    pub key: PublicKey,
+    pub id: DeviceId,
+    pub keys: PublicKeys,
     pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
-    pub key: PublicKey,
+    pub id: DeviceId,
+    pub endpoint: EndpointId,
     pub relay: RelayUrl,
     pub name: String,
     /// The device whose machine runs it.
-    pub host: Option<PublicKey>,
+    pub host: Option<DeviceId>,
 }
 
-/// What an account's log comes to.
+/// What a copy of an account's log comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
+    /// The devices in: admitted and never removed.
     pub members: Vec<Member>,
     pub servers: Vec<Listed>,
-    /// Each invite no join has taken: its entry, its key and when it expires.
-    pub open_invites: Vec<(Digest, PublicKey, i64)>,
-    /// Each device that left, and the account it left for.
-    pub left: Vec<(PublicKey, AccountId)>,
+    /// The servers whose newest entry forgets them, as they were last listed.
+    pub forgotten: Vec<Listed>,
 }
 
 impl State {
-    pub fn is_member(&self, key: &PublicKey) -> bool {
-        self.members.iter().any(|member| member.key == *key)
+    pub fn member(&self, id: &DeviceId) -> Option<&Member> {
+        self.members.iter().find(|member| member.id == *id)
     }
+
+    pub fn is_member(&self, id: &DeviceId) -> bool {
+        self.member(id).is_some()
+    }
+}
+
+/// `text` cut to what a name holds, for one no user typed here.
+pub fn as_name(text: &str) -> String {
+    text.chars().filter(|char| !char.is_control()).take(NAME_CHARS).collect()
 }
 
 pub fn is_name(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= NAME_CHARS && !name.chars().any(char::is_control)
 }
 
+/// A joining device's signature that it asks into `account` under `name`, which its admission carries.
+pub fn consent(account: AccountId, key: &DeviceKey, name: &str) -> Signature {
+    key.sign(&consent_claim(account, key.public(), name))
+}
+
+fn consent_claim(account: AccountId, device: &PublicKeys, name: &str) -> Vec<u8> {
+    let keys = serde_json::to_vec(device).expect("keys serialize");
+    [CONSENT_LABEL, &account.0, &keys, name.as_bytes()].concat()
+}
+
+fn entry_claim(entry: &Entry) -> Vec<u8> {
+    [ENTRY_LABEL, &serde_json::to_vec(entry).expect("an entry serializes")].concat()
+}
+
 impl Account {
     /// A device's first account, whose id its key alone decides.
-    pub fn first(creator: PublicKey) -> Self {
-        Self { creator, nonce: String::new(), entries: Vec::new() }
-    }
-
-    /// A one-device account no earlier one shares an id with.
-    pub fn fresh(creator: PublicKey) -> Self {
-        let mut nonce = [0u8; NONCE_BYTES];
-        SystemRandom::new().fill(&mut nonce).expect("the system RNG works");
-        Self { creator, nonce: hex::encode(nonce), entries: Vec::new() }
+    pub fn first(creator: &PublicKeys) -> Self {
+        Self { creator: creator.clone(), nonce: String::new(), entries: Vec::new() }
     }
 
     pub fn id(&self) -> AccountId {
-        Digest::of(&[ID_LABEL, self.creator.as_bytes(), self.nonce.as_bytes()])
+        Digest::of(&[ID_LABEL, self.creator.id().as_bytes(), self.nonce.as_bytes()])
     }
 
-    /// The same account with none of its entries.
-    fn bare(&self) -> Self {
-        Self { creator: self.creator, nonce: self.nonce.clone(), entries: Vec::new() }
+    /// Every entry's id, which tells another holder what to leave out.
+    pub fn ids(&self) -> Vec<Digest> {
+        self.entries.iter().map(Signed::id).collect()
     }
 
-    fn heads(&self) -> Vec<Digest> {
-        let named: std::collections::HashSet<Digest> =
-            self.entries.iter().flat_map(|signed| signed.entry.parents.iter().copied()).collect();
-        let mut heads: Vec<Digest> =
-            self.entries.iter().map(Signed::hash).filter(|hash| !named.contains(hash)).collect();
-        heads.sort();
-        heads
-    }
-
-    /// When an entry appended now is timed: later than every entry this log holds.
-    fn next_at(&self) -> i64 {
+    /// Appends `change` as `key`'s, timed later than every entry this copy holds, and returns it; a device that is
+    /// not in this copy signs nothing.
+    pub fn append(&mut self, key: &DeviceKey, change: Change) -> Result<Signed, String> {
+        change.check()?;
+        if !self.state().is_member(&key.id()) {
+            return Err(format!("{} is not in account {}", key.id(), self.id().short()));
+        }
         let latest = self.entries.iter().map(|signed| signed.entry.at + 1).max().unwrap_or(i64::MIN);
-        crate::now().max(latest)
+        let entry = Entry { account: self.id(), at: crate::now().max(latest), change };
+        let signed = Signed { signature: key.sign(&entry_claim(&entry)), entry, by: key.id() };
+        self.entries.push(signed.clone());
+        Ok(signed)
     }
 
-    /// Appends `change` as `key`'s, after every entry this log holds and later than any of them, and returns its
-    /// hash.
-    pub fn append(&mut self, key: &DeviceKey, change: Change) -> Digest {
-        let at = self.next_at();
-        self.append_at(key, at, change)
+    /// The entries a holder of the ids `held` lacks, in the order this copy took them.
+    pub fn since(&self, held: &[Digest]) -> Vec<Signed> {
+        let held: HashSet<&Digest> = held.iter().collect();
+        self.entries.iter().filter(|signed| !held.contains(&signed.id())).cloned().collect()
     }
 
-    fn append_at(&mut self, key: &DeviceKey, at: i64, change: Change) -> Digest {
-        let signed = sign(self.id(), key, Entry { parents: self.heads(), at, change });
-        let hash = signed.hash();
-        self.entries.push(signed);
-        hash
-    }
-
-    /// Appends an invite and returns its entry's hash, the secret a joining device proves, and when it expires.
-    pub fn invite(&mut self, key: &DeviceKey) -> (Digest, SecretKey, i64) {
-        let secret = SecretKey::generate();
-        let at = self.next_at();
-        let expires_at = at + INVITE_LIFETIME_MS;
-        let change = Change::Invite { key: secret.public().into(), expires_at };
-        (self.append_at(key, at, change), secret, expires_at)
-    }
-
-    /// The entry by which `key` takes the place of the invite `invite` names, proved with its `secret`.
-    pub fn join(id: AccountId, invite: Digest, secret: &SecretKey, key: &DeviceKey, name: String) -> Signed {
-        let proof = Signature(secret.sign(&join_claim(id, &key.public())));
-        let change = Change::Join { invite: secret.public().into(), name, proof };
-        sign(id, key, Entry { parents: vec![invite], at: crate::now(), change })
-    }
-
-    /// Takes every entry of `other` this log lacks, once each is signed by its device and names only entries the
-    /// two logs hold. Returns how many it took; on a refusal this log is unchanged.
-    pub fn merge(&mut self, other: &Account) -> Result<usize, String> {
-        if other.id() != self.id() {
-            return Err(format!("account {} is not account {}", other.id().short(), self.id().short()));
-        }
-        let too_many = || format!("an account holds at most {MAX_ENTRIES} entries");
-        if other.entries.len() > MAX_ENTRIES {
-            return Err(too_many());
-        }
-        let latest = crate::now() + MAX_CLOCK_AHEAD_MS;
-        let mut merged = self.entries.clone();
-        let mut seen: std::collections::HashSet<Digest> = self.entries.iter().map(Signed::hash).collect();
-        for signed in &other.entries {
-            if seen.insert(signed.hash()) {
-                if signed.entry.at > latest {
-                    return Err(format!(
-                        "entry {} is timed more than a day past this device's clock; check the clock",
-                        signed.hash().short()
-                    ));
-                }
-                self.check_signature(signed)?;
-                merged.push(signed.clone());
+    /// Takes `theirs` in order, each only from a device in this copy as it arrives, and returns how many it kept. A
+    /// refused entry refuses them all and leaves this copy unchanged.
+    pub fn merge(&mut self, theirs: &[Signed]) -> Result<usize, String> {
+        let (id, latest) = (self.id(), crate::now() + MAX_CLOCK_AHEAD_MS);
+        let mut roll = Roll::of(self);
+        let mut taken = Vec::new();
+        for signed in theirs {
+            if roll.takes(id, latest, signed)? {
+                roll.apply(signed);
+                taken.push(signed.clone());
             }
         }
-        if merged.len() > MAX_ENTRIES {
-            return Err(too_many());
+        if taken.is_empty() {
+            return Ok(0);
         }
-        if let Some(orphan) =
-            merged.iter().find(|signed| signed.entry.parents.iter().any(|parent| !seen.contains(parent)))
-        {
-            return Err(format!("entry {} names an entry neither log holds", orphan.hash().short()));
-        }
-        let taken = merged.len() - self.entries.len();
+        let ids: HashSet<Digest> = taken.iter().map(Signed::id).collect();
+        let merged = capped([self.entries.clone(), taken].concat());
+        let kept = merged.iter().filter(|signed| ids.contains(&signed.id())).count();
         self.entries = merged;
-        Ok(taken)
+        Ok(kept)
     }
 
-    /// The account `other` holds, its entries checked as `merge` checks them.
+    /// The account `other` holds, its entries taken as `merge` takes them.
     pub fn checked(other: &Account) -> Result<Self, String> {
-        let mut account = other.bare();
-        account.merge(other)?;
+        let mut account = Self { entries: Vec::new(), ..other.clone() };
+        account.merge(&other.entries)?;
         Ok(account)
     }
 
-    fn check_signature(&self, signed: &Signed) -> Result<(), String> {
-        signed
-            .by
-            .endpoint()
-            .verify(&entry_claim(self.id(), &signed.entry), &signed.signature.0)
-            .map_err(|_| format!("entry {} is not signed by {}", signed.hash().short(), signed.by))
-    }
-
     pub fn state(&self) -> State {
-        Graph::new(self).state()
-    }
-}
-
-fn entry_claim(id: AccountId, entry: &Entry) -> Vec<u8> {
-    [ENTRY_LABEL, &id.0, &serde_json::to_vec(entry).expect("an entry serializes")].concat()
-}
-
-fn sign(id: AccountId, key: &DeviceKey, entry: Entry) -> Signed {
-    let signature = Signature(key.secret().sign(&entry_claim(id, &entry)));
-    Signed { entry, by: key.public(), signature }
-}
-
-fn join_claim(id: AccountId, joiner: &PublicKey) -> Vec<u8> {
-    [JOIN_LABEL, &id.0, joiner.as_bytes()].concat()
-}
-
-/// A set of entries, by their place in topological order.
-#[derive(Clone)]
-struct Set(Vec<u64>);
-
-impl Set {
-    fn empty(len: usize) -> Self {
-        Self(vec![0; len.div_ceil(64)])
-    }
-
-    fn insert(&mut self, at: usize) {
-        self.0[at / 64] |= 1 << (at % 64);
-    }
-
-    fn has(&self, at: usize) -> bool {
-        self.0[at / 64] & (1 << (at % 64)) != 0
-    }
-
-    fn union(&mut self, other: &Self) {
-        self.0.iter_mut().zip(&other.0).for_each(|(mine, theirs)| *mine |= theirs);
-    }
-}
-
-/// The log in topological order, each entry with every entry before it, and what each entry comes to.
-///
-/// Every decision rests only on entries before its own, or on removals, which are decided by their own past. So one
-/// pass in topological order decides each removal first, within the entries before it, and then every other entry over
-/// the whole log, each from decisions already made.
-struct Graph<'a> {
-    id: AccountId,
-    creator: PublicKey,
-    entries: Vec<(&'a Signed, Digest)>,
-    index: HashMap<Digest, usize>,
-    before: Vec<Set>,
-    /// Each device's joins, and its removals: the removes naming it and its own leaves.
-    joins: HashMap<PublicKey, Vec<usize>>,
-    removals: HashMap<PublicKey, Vec<usize>>,
-    /// The join that takes each invite, by place: the earliest well-formed one.
-    takes: HashMap<usize, usize>,
-    /// Whether each removal counts, by its own past.
-    stands: Vec<bool>,
-    /// Whether each join and other entry counts over the whole log.
-    whole: Vec<bool>,
-}
-
-impl<'a> Graph<'a> {
-    fn new(account: &'a Account) -> Self {
-        let mut pending: Vec<(&Signed, Digest)> =
-            account.entries.iter().map(|signed| (signed, signed.hash())).collect();
-        pending.sort_by_key(|(_, hash)| *hash);
-        let mut entries = Vec::with_capacity(pending.len());
-        let mut placed: HashMap<Digest, usize> = HashMap::new();
-        while !pending.is_empty() {
-            let (ready, waiting): (Vec<_>, Vec<_>) = pending
-                .into_iter()
-                .partition(|(signed, _)| signed.entry.parents.iter().all(|parent| placed.contains_key(parent)));
-            if ready.is_empty() {
-                break;
-            }
-            for (signed, hash) in ready {
-                placed.insert(hash, entries.len());
-                entries.push((signed, hash));
-            }
-            pending = waiting;
-        }
-        let len = entries.len();
-        let mut before: Vec<Set> = Vec::with_capacity(len);
-        for (signed, _) in &entries {
-            let mut set = Set::empty(len);
-            for parent in &signed.entry.parents {
-                let at = placed[parent];
-                set.insert(at);
-                set.union(&before[at]);
-            }
-            before.push(set);
-        }
-        let mut graph = Self {
-            id: account.id(),
-            creator: account.creator,
-            entries,
-            index: placed,
-            before,
-            joins: HashMap::new(),
-            removals: HashMap::new(),
-            takes: HashMap::new(),
-            stands: vec![false; len],
-            whole: Vec::new(),
-        };
-        for at in 0..len {
-            let signed = graph.entries[at].0;
+        let mut admitted: Vec<(PublicKeys, Option<String>)> = vec![(self.creator.clone(), None)];
+        let mut removed = HashSet::new();
+        let mut names: HashMap<DeviceId, (String, (i64, Digest))> = HashMap::new();
+        let mut servers: HashMap<DeviceId, (Option<Listed>, (i64, Digest))> = HashMap::new();
+        let mut last_listed: HashMap<DeviceId, (Listed, (i64, Digest))> = HashMap::new();
+        for signed in &self.entries {
+            let order = (signed.entry.at, signed.id());
             match &signed.entry.change {
-                Change::Join { .. } if graph.well_formed(at) => {
-                    graph.joins.entry(signed.by).or_default().push(at);
-                    let Some((invite, _)) = graph.invite_of(at) else { continue };
-                    let earliest = graph.takes.get(&invite).is_none_or(|&taken| graph.order(at) < graph.order(taken));
-                    if earliest {
-                        graph.takes.insert(invite, at);
-                    }
-                }
-                Change::Remove { device } => graph.removals.entry(*device).or_default().push(at),
-                Change::Leave { .. } => graph.removals.entry(signed.by).or_default().push(at),
-                _ => {}
-            }
-        }
-        for at in 0..len {
-            if matches!(graph.entries[at].0.entry.change, Change::Remove { .. } | Change::Leave { .. }) {
-                let within = &graph.before[at];
-                let counts = graph.tally(Some(within), Some(&graph.behind(at)), at);
-                graph.stands[at] = graph.well_formed(at) && graph.member_at(Some(within), &counts, at);
-            }
-        }
-        graph.whole = graph.tally(None, None, len);
-        graph
-    }
-
-    /// Where an entry falls among others: by its time, then its hash.
-    fn order(&self, at: usize) -> (i64, Digest) {
-        (self.entries[at].0.entry.at, self.entries[at].1)
-    }
-
-    /// The joins and invites whose counts decide whether `at`'s device was a member when it appended it: the joins of
-    /// its device it names, each one's invite, and so on back through each inviter.
-    fn behind(&self, at: usize) -> Set {
-        let mut needed = Set::empty(self.entries.len());
-        let mut pending = vec![at];
-        while let Some(next) = pending.pop() {
-            let by = self.entries[next].0.by;
-            for &join in self.joins.get(&by).into_iter().flatten() {
-                if !self.before[next].has(join) || needed.has(join) {
-                    continue;
-                }
-                needed.insert(join);
-                if let Some((invite, _)) = self.invite_of(join)
-                    && !needed.has(invite)
-                {
-                    needed.insert(invite);
-                    pending.push(invite);
-                }
-            }
-        }
-        needed
-    }
-
-    /// Whether each join and other entry among the first `len` that `only` holds counts, considering only the
-    /// removals `within` holds; with neither, every entry over the whole log.
-    fn tally(&self, within: Option<&Set>, only: Option<&Set>, len: usize) -> Vec<bool> {
-        let mut counts = vec![false; len];
-        for at in 0..len {
-            if only.is_some_and(|only| !only.has(at)) {
-                continue;
-            }
-            counts[at] = match self.entries[at].0.entry.change {
-                Change::Remove { .. } => false,
-                Change::Join { .. } => self.join_counts(within, &counts, at),
-                _ => self.well_formed(at) && self.member_at(within, &counts, at),
-            };
-        }
-        counts
-    }
-
-    /// Later than every entry it names; an invite open for exactly its lifetime; a name one line of at most
-    /// `NAME_CHARS`; a join naming its invite among its parents, proved with that invite's secret before the invite
-    /// expires. A join is timed by the joining device's clock, which may trail its invite's; the server holding the
-    /// invite admits only the first.
-    fn well_formed(&self, at: usize) -> bool {
-        let (signed, _) = self.entries[at];
-        let entry = &signed.entry;
-        let later = entry.parents.iter().all(|parent| self.entries[self.index[parent]].0.entry.at < entry.at);
-        (later || matches!(entry.change, Change::Join { .. }))
-            && match &entry.change {
-                Change::Invite { expires_at, .. } => *expires_at == entry.at + INVITE_LIFETIME_MS,
-                Change::Join { invite, name, proof } => {
-                    is_name(name)
-                        && self.invite_of(at).is_some_and(|(_, expires_at)| {
-                            entry.at <= expires_at
-                                && invite.endpoint().verify(&join_claim(self.id, &signed.by), &proof.0).is_ok()
-                        })
-                }
-                Change::Name { name } | Change::ListServer { name, .. } => is_name(name),
-                _ => true,
-            }
-    }
-
-    /// The invite among a join's parents whose key the join names, and when it expires.
-    fn invite_of(&self, at: usize) -> Option<(usize, i64)> {
-        let (signed, _) = self.entries[at];
-        let Change::Join { invite, .. } = &signed.entry.change else { return None };
-        signed.entry.parents.iter().map(|parent| self.index[parent]).find_map(|parent| {
-            match &self.entries[parent].0.entry.change {
-                Change::Invite { key, expires_at } if key == invite => Some((parent, *expires_at)),
-                _ => None,
-            }
-        })
-    }
-
-    /// Whether the entry counts: a removal by its own past, any other entry over the whole log.
-    fn counts(&self, at: usize) -> bool {
-        match self.entries[at].0.entry.change {
-            Change::Remove { .. } => self.stands[at],
-            _ => self.whole[at],
-        }
-    }
-
-    /// Whether the entry's device was a member when it appended it, by `counts`, what the entries before it come to.
-    /// A membership runs from the device's creation or a counting join the entry names, until a counting removal
-    /// names that start; the entry stands only when every such removal names the entry too.
-    fn member_at(&self, within: Option<&Set>, counts: &[bool], at: usize) -> bool {
-        let by = self.entries[at].0.by;
-        (by == self.creator && !self.ended(within, by, None, Some(at)))
-            || self
-                .joins
-                .get(&by)
-                .into_iter()
-                .flatten()
-                .any(|&join| self.before[at].has(join) && counts[join] && !self.ended(within, by, Some(join), Some(at)))
-    }
-
-    /// Whether a counting removal of `device`, among those `within` holds, names the membership that began at
-    /// `start` (none for the creator's) and does not name `at`.
-    fn ended(&self, within: Option<&Set>, device: PublicKey, start: Option<usize>, at: Option<usize>) -> bool {
-        self.removals.get(&device).into_iter().flatten().any(|&removal| {
-            Some(removal) != at
-                && within.is_none_or(|within| within.has(removal))
-                && start.is_none_or(|start| self.before[removal].has(start))
-                && at.is_none_or(|at| !self.before[removal].has(at))
-                && self.stands[removal]
-        })
-    }
-
-    /// A join counts when it takes a counting invite, no removal of its device runs alongside it, and no removal of
-    /// its inviter names the invite but not the join.
-    fn join_counts(&self, within: Option<&Set>, counts: &[bool], at: usize) -> bool {
-        let Some((invite, _)) = self.invite_of(at).filter(|_| self.well_formed(at)) else { return false };
-        let (by, inviter) = (self.entries[at].0.by, self.entries[invite].0.by);
-        let alongside = self.removals.get(&by).into_iter().flatten().any(|&removal| {
-            within.is_none_or(|within| within.has(removal))
-                && !self.before[at].has(removal)
-                && !self.before[removal].has(at)
-                && self.stands[removal]
-        });
-        self.takes.get(&invite) == Some(&at)
-            && counts[invite]
-            && !alongside
-            && !self.ended(within, inviter, Some(invite), Some(at))
-    }
-
-    /// Whether the device's newest membership is still open at the end of the log.
-    fn is_member(&self, device: PublicKey) -> bool {
-        (device == self.creator && !self.ended(None, device, None, None))
-            || self
-                .joins
-                .get(&device)
-                .into_iter()
-                .flatten()
-                .any(|&join| self.whole[join] && !self.ended(None, device, Some(join), None))
-    }
-
-    fn state(&self) -> State {
-        let mut names = HashMap::from([(self.creator, (String::new(), (i64::MIN, Digest([0; 32]))))]);
-        let mut servers = HashMap::new();
-        let (mut invites, mut taken, mut left) = (Vec::new(), std::collections::HashSet::new(), Vec::new());
-        for (at, (signed, hash)) in self.entries.iter().enumerate().filter(|&(at, _)| self.counts(at)) {
-            let order = self.order(at);
-            match &signed.entry.change {
-                Change::ListServer { server, relay, name, host } => {
-                    let listed = Listed { key: *server, relay: relay.clone(), name: name.clone(), host: *host };
-                    keep_newest(&mut servers, *server, Some(listed), order);
-                }
-                Change::ForgetServer { server } => keep_newest(&mut servers, *server, None, order),
-                Change::Invite { key, expires_at } => invites.push((*hash, *key, *expires_at)),
-                Change::Join { invite, name, .. } => {
-                    taken.insert(*invite);
-                    keep_newest(&mut names, signed.by, name.clone(), order);
+                Change::Admit { device, name, .. } => admitted.push((device.clone(), Some(name.clone()))),
+                Change::Remove { device } => {
+                    removed.insert(*device);
                 }
                 Change::Name { name } => keep_newest(&mut names, signed.by, name.clone(), order),
-                Change::Leave { to } => left.push((signed.by, *to)),
-                Change::Remove { .. } => {}
+                Change::ListServer { server, endpoint, relay, name, host } => {
+                    let (id, endpoint, relay, name, host) = (*server, *endpoint, relay.clone(), name.clone(), *host);
+                    let listed = Listed { id, endpoint, relay, name, host };
+                    keep_newest(&mut last_listed, id, listed.clone(), order);
+                    keep_newest(&mut servers, id, Some(listed), order);
+                }
+                Change::ForgetServer { server } => keep_newest(&mut servers, *server, None, order),
             }
         }
-        let mut members: Vec<Member> = names
+        let mut members: Vec<Member> = admitted
             .into_iter()
-            .filter(|(key, _)| self.is_member(*key))
-            .map(|(key, (name, _))| Member { key, name })
+            .filter(|(keys, _)| !removed.contains(&keys.id()))
+            .map(|(keys, admitted_as)| {
+                let id = keys.id();
+                let name = names.remove(&id).map(|(name, _)| name).or(admitted_as).unwrap_or_default();
+                Member { id, keys, name }
+            })
             .collect();
-        members.sort_by(|a, b| (&a.name, a.key.as_bytes()).cmp(&(&b.name, b.key.as_bytes())));
-        let mut servers: Vec<Listed> = servers.into_values().filter_map(|(listed, _)| listed).collect();
-        servers.sort_by(|a, b| (&a.name, a.key.as_bytes()).cmp(&(&b.name, b.key.as_bytes())));
-        invites.retain(|(hash, key, _)| {
-            let by = self.entries[self.index[hash]].0.by;
-            !taken.contains(key) && members.iter().any(|member| member.key == by)
-        });
-        State { members, servers, open_invites: invites, left }
+        members.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
+        let (mut listed, mut forgotten) = (Vec::new(), Vec::new());
+        for (id, (newest, _)) in servers {
+            match (newest, last_listed.remove(&id).map(|(server, _)| server)) {
+                (Some(server), _) => listed.push(server),
+                (None, Some(server)) => forgotten.push(server),
+                (None, None) => {}
+            }
+        }
+        listed.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
+        forgotten.sort_by_key(|server| server.id);
+        State { members, servers: listed, forgotten }
+    }
+
+    /// Every admission this copy took, in order: what a device that missed some needs to check who signed an entry.
+    pub fn admissions(&self) -> Vec<Signed> {
+        let admits = self.entries.iter().filter(|signed| matches!(signed.entry.change, Change::Admit { .. }));
+        admits.cloned().collect()
+    }
+
+    /// The entry this copy took that put `device` out.
+    pub fn removal_of(&self, device: &DeviceId) -> Option<&Signed> {
+        self.entries
+            .iter()
+            .find(|signed| matches!(signed.entry.change, Change::Remove { device: out } if out == *device))
+    }
+
+    /// Takes a removal of `device` that another peer took, once this copy would take it as it arrives after the
+    /// `admissions` that peer took: signed by a device in this copy, or by one those admissions let in from devices in
+    /// this copy.
+    pub fn take_removal(&mut self, device: &DeviceId, admissions: &[Signed], removal: &Signed) -> Result<(), String> {
+        let (id, latest) = (self.id(), crate::now() + MAX_CLOCK_AHEAD_MS);
+        if removal.entry.account != id || removal.entry.change != (Change::Remove { device: *device }) {
+            return Err(format!("entry {} is no removal of {device} from this account", removal.id().short()));
+        }
+        if self.removal_of(device).is_some() {
+            return Ok(());
+        }
+        let mut vouched = self.clone();
+        let admits = admissions.iter().filter(|signed| matches!(signed.entry.change, Change::Admit { .. }));
+        vouched.merge(&admits.cloned().collect::<Vec<_>>())?;
+        if !Roll::of(&vouched).takes(id, latest, removal)? {
+            return Err(format!("entry {} is not signed by a device in this account", removal.id().short()));
+        }
+        self.entries.push(removal.clone());
+        Ok(())
     }
 }
 
-fn keep_newest<V>(map: &mut HashMap<PublicKey, (V, (i64, Digest))>, key: PublicKey, value: V, order: (i64, Digest)) {
+/// Who a copy of the log holds as it stands: every device it admitted, by its keys, those it removed, and the entries
+/// it took.
+struct Roll {
+    keys: HashMap<DeviceId, PublicKeys>,
+    removed: HashSet<DeviceId>,
+    held: HashSet<Digest>,
+}
+
+impl Roll {
+    fn of(account: &Account) -> Self {
+        let keys = HashMap::from([(account.creator.id(), account.creator.clone())]);
+        let mut roll = Self { keys, removed: HashSet::new(), held: HashSet::new() };
+        account.entries.iter().for_each(|signed| roll.apply(signed));
+        roll
+    }
+
+    fn is_in(&self, device: &DeviceId) -> bool {
+        self.keys.contains_key(device) && !self.removed.contains(device)
+    }
+
+    fn apply(&mut self, signed: &Signed) {
+        self.held.insert(signed.id());
+        match &signed.entry.change {
+            Change::Admit { device, .. } => {
+                self.keys.entry(device.id()).or_insert_with(|| device.clone());
+            }
+            Change::Remove { device } => {
+                self.removed.insert(*device);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this copy takes `signed` as it arrives: an entry it holds or one whose device is not in adds nothing, as
+    /// do an admission of a device already admitted or removed and a removal of a device never admitted; a malformed
+    /// or forged one is refused.
+    fn takes(&self, account: AccountId, latest: i64, signed: &Signed) -> Result<bool, String> {
+        let id = signed.id();
+        if self.held.contains(&id) {
+            return Ok(false);
+        }
+        let refused = |why: &str| Err(format!("entry {} {why}", id.short()));
+        let Entry { account: of, at, change } = &signed.entry;
+        if *of != account {
+            return refused("belongs to another account");
+        }
+        if *at > latest {
+            return refused("is timed more than a day past this device's clock; check the clock");
+        }
+        if let Err(error) = change.check() {
+            return refused(&format!("is malformed: {error}"));
+        }
+        let Some(keys) = self.keys.get(&signed.by) else { return Ok(false) };
+        if !signed.signs(keys) {
+            return refused(&format!("is not signed by {}", signed.by));
+        }
+        match change {
+            Change::Admit { device, name, consent } => {
+                if !device.verify(&consent_claim(account, device, name), consent) {
+                    return refused("admits a device that did not ask to join");
+                }
+                if self.keys.contains_key(&device.id()) || self.removed.contains(&device.id()) {
+                    return Ok(false);
+                }
+            }
+            Change::Remove { device } if !self.keys.contains_key(device) => return Ok(false),
+            _ => {}
+        }
+        Ok(self.is_in(&signed.by))
+    }
+}
+
+/// `entries` with each device's entries besides removals cut to `DEVICE_ENTRIES`: its admissions first, earliest
+/// first, then its newest other entries.
+fn capped(entries: Vec<Signed>) -> Vec<Signed> {
+    let mut by_device: HashMap<DeviceId, Vec<usize>> = HashMap::new();
+    for (at, signed) in entries.iter().enumerate() {
+        if !matches!(signed.entry.change, Change::Remove { .. }) {
+            by_device.entry(signed.by).or_default().push(at);
+        }
+    }
+    let mut dropped = HashSet::new();
+    for mut placed in by_device.into_values().filter(|placed| placed.len() > DEVICE_ENTRIES) {
+        let order: HashMap<usize, (bool, (i64, Digest))> = placed
+            .iter()
+            .map(|&at| {
+                let signed = &entries[at];
+                (at, (matches!(signed.entry.change, Change::Admit { .. }), (signed.entry.at, signed.id())))
+            })
+            .collect();
+        placed.sort_by(|a, b| match (order[a], order[b]) {
+            ((true, a), (true, b)) => a.cmp(&b),
+            ((false, a), (false, b)) => b.cmp(&a),
+            ((admit, _), _) if admit => Ordering::Less,
+            _ => Ordering::Greater,
+        });
+        dropped.extend(placed.split_off(DEVICE_ENTRIES));
+    }
+    entries.into_iter().enumerate().filter(|(at, _)| !dropped.contains(at)).map(|(_, signed)| signed).collect()
+}
+
+fn keep_newest<V>(map: &mut HashMap<DeviceId, (V, (i64, Digest))>, key: DeviceId, value: V, order: (i64, Digest)) {
     if map.get(&key).is_none_or(|(_, known)| order > *known) {
         map.insert(key, (value, order));
-    }
-}
-
-/// Everything a device needs to join an account: the invite's entry and secret, the account, and the key and relay
-/// of the server that holds the invite. Spelled
-/// `octopus://<server key>?join=<secret>&account=<id>&invite=<entry hash>&relay=<relay URL>`.
-#[derive(Clone)]
-pub struct Link {
-    pub server: PublicKey,
-    pub relay: RelayUrl,
-    pub account: AccountId,
-    pub invite: Digest,
-    pub secret: SecretKey,
-}
-
-const SCHEME: &str = "octopus";
-
-impl fmt::Display for Link {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut url = url::Url::parse(&format!("{SCHEME}://{}", self.server.hex())).expect("a hex host is a URL");
-        url.query_pairs_mut()
-            .append_pair("join", &hex::encode(self.secret.to_bytes()))
-            .append_pair("account", &self.account.to_string())
-            .append_pair("invite", &self.invite.to_string())
-            .append_pair("relay", self.relay.as_str());
-        f.write_str(url.as_str())
-    }
-}
-
-impl fmt::Debug for Link {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Link({}, {}, {})", self.account.short(), self.server, self.relay)
-    }
-}
-
-impl PartialEq for Link {
-    fn eq(&self, other: &Self) -> bool {
-        self.to_string() == other.to_string()
-    }
-}
-
-impl FromStr for Link {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let shape =
-            format!("a link is {SCHEME}://<server key>?join=<secret>&account=<id>&invite=<hash>&relay=<relay URL>");
-        let url = url::Url::parse(text.trim()).map_err(|error| format!("{shape}: {error}"))?;
-        let bare = url.username().is_empty() && url.password().is_none() && url.port().is_none();
-        let server = match (url.scheme(), url.host_str(), url.path(), url.fragment()) {
-            (SCHEME, Some(server), "", None) if bare => PublicKey::from_hex(server)?,
-            _ => return Err(shape),
-        };
-        let (mut secret, mut account, mut invite, mut relay) = (None, None, None, None);
-        for (name, value) in url.query_pairs() {
-            let twice = match name.as_ref() {
-                "join" => {
-                    let bytes: [u8; 32] = hex::decode(value.as_ref())
-                        .ok()
-                        .and_then(|bytes| bytes.try_into().ok())
-                        .ok_or("a link's join is 32 bytes of hex")?;
-                    secret.replace(SecretKey::from_bytes(&bytes)).is_some()
-                }
-                "account" => account.replace(value.parse()?).is_some(),
-                "invite" => invite.replace(value.parse()?).is_some(),
-                "relay" => relay.replace(remote::relay(&value)?).is_some(),
-                other => return Err(format!("a link has no {other}; {shape}")),
-            };
-            if twice {
-                return Err(format!("a link names one {name}"));
-            }
-        }
-        match (secret, account, invite, relay) {
-            (Some(secret), Some(account), Some(invite), Some(relay)) => {
-                Ok(Self { server, relay, account, invite, secret })
-            }
-            (secret, account, invite, relay) => {
-                let missing = [
-                    ("join", secret.is_none()),
-                    ("account", account.is_none()),
-                    ("invite", invite.is_none()),
-                    ("relay", relay.is_none()),
-                ];
-                let missing: Vec<&str> =
-                    missing.into_iter().filter_map(|(name, absent)| absent.then_some(name)).collect();
-                Err(format!("the link names no {}", missing.join(" and no ")))
-            }
-        }
     }
 }
 
@@ -737,225 +487,163 @@ mod tests {
         "https://relay.example./".parse().expect("a relay URL")
     }
 
-    /// `joiner` joins `account` through an invite `inviter` appends.
-    fn link(account: &mut Account, inviter: &DeviceKey, joiner: &DeviceKey, name: &str) {
-        let (invite, secret, _) = account.invite(inviter);
-        let join = Account::join(account.id(), invite, &secret, joiner, name.into());
-        account.entries.push(join);
+    fn devices<const N: usize>() -> [DeviceKey; N] {
+        std::array::from_fn(|_| DeviceKey::generate())
+    }
+
+    fn append(account: &mut Account, by: &DeviceKey, change: Change) -> Signed {
+        account.append(by, change).expect("append")
+    }
+
+    fn admit(account: &mut Account, by: &DeviceKey, device: &DeviceKey, name: &str) -> Signed {
+        let consent = consent(account.id(), device, name);
+        append(account, by, Change::Admit { device: device.public().clone(), name: name.into(), consent })
+    }
+
+    fn remove(account: &mut Account, by: &DeviceKey, device: &DeviceKey) -> Signed {
+        append(account, by, Change::Remove { device: device.id() })
     }
 
     fn names(account: &Account) -> Vec<String> {
         account.state().members.into_iter().map(|member| member.name).collect()
     }
 
-    #[test]
-    fn a_device_joins_through_one_invite_and_its_servers_reach_every_member() {
-        let (laptop, phone, tablet) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
+    fn named(laptop: &DeviceKey) -> Account {
         let mut account = Account::first(laptop.public());
-        account.append(&laptop, Change::Name { name: "laptop".into() });
-        let (invite, secret, _) = account.invite(&laptop);
-        account.entries.push(Account::join(account.id(), invite, &secret, &phone, "phone".into()));
-        account.entries.push(Account::join(account.id(), invite, &secret, &tablet, "tablet".into()));
+        append(&mut account, laptop, Change::Name { name: "laptop".into() });
+        account
+    }
+
+    #[test]
+    fn every_admitted_device_lists_servers_for_all_and_the_newest_entry_for_a_server_stands() {
+        let [laptop, phone, mac] = devices();
+        let mut account = named(&laptop);
+        admit(&mut account, &laptop, &phone, "phone");
+        let (server, endpoint, host) = (mac.id(), mac.public().endpoint(), Some(laptop.id()));
+        for name in ["mac", "desk"] {
+            append(
+                &mut account,
+                &phone,
+                Change::ListServer { server, endpoint, relay: relay(), name: name.into(), host },
+            );
+        }
         let state = account.state();
-        assert_eq!(state.members.len(), 2, "an invite admits one device: {:?}", state.members);
-        let joined = state.members.iter().find(|member| member.key != laptop.public()).expect("a joined device").key;
-        let joined = [&phone, &tablet].into_iter().find(|key| key.public() == joined).expect("one of the two");
-        let server = DeviceKey::generate().public();
-        account.append(joined, Change::ListServer { server, relay: relay(), name: "mac".into(), host: None });
+        assert_eq!(names(&account), ["laptop", "phone"]);
+        assert_eq!((state.servers[0].name.as_str(), state.servers[0].host), ("desk", host));
+        assert_eq!(Account::checked(&account).expect("a signed log checks"), account);
+        append(&mut account, &laptop, Change::ForgetServer { server });
         let state = account.state();
-        assert!(state.is_member(&laptop.public()) && state.open_invites.is_empty());
-        assert_eq!(state.servers.iter().map(|listed| listed.name.as_str()).collect::<Vec<_>>(), ["mac"]);
-        assert_eq!(Account::checked(&account).expect("a log of signed entries checks"), account);
+        assert!(state.servers.is_empty());
+        assert_eq!(state.forgotten.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(), ["desk"]);
     }
 
     #[test]
-    fn a_log_flooded_by_throwaway_keys_or_by_a_members_removals_is_decided_at_once() {
-        let (laptop, phone) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut chained = Account::first(laptop.public());
-        let mut inviter = DeviceKey::generate();
-        for _ in 0..60 {
-            let next = DeviceKey::generate();
-            for _ in 0..2 {
-                link(&mut chained, &inviter, &next, "junk");
-            }
-            inviter = next;
-        }
-        chained.append(&inviter, Change::Remove { device: laptop.public() });
-        let mut flooded = Account::first(laptop.public());
-        link(&mut flooded, &laptop, &phone, "phone");
-        for _ in 0..200 {
-            flooded.append(&phone, Change::Invite { key: DeviceKey::generate().public(), expires_at: 0 });
-        }
-        for _ in 0..200 {
-            flooded.append(&phone, Change::Remove { device: phone.public() });
-        }
-        let started = std::time::Instant::now();
-        assert!(chained.state().is_member(&laptop.public()), "no throwaway key is a member");
-        assert_eq!(names(&flooded), [""], "the phone removed itself");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
-    }
-
-    #[test]
-    fn an_entry_timed_past_the_clock_or_a_name_with_a_control_character_is_refused_or_void() {
-        let (laptop, phone) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut ours = Account::first(laptop.public());
-        link(&mut ours, &laptop, &phone, "phone");
-        let mut theirs = ours.clone();
-        theirs.append_at(&phone, i64::MAX, Change::Name { name: "later".into() });
-        assert!(ours.merge(&theirs).expect_err("future").contains("past this device's clock"));
-        ours.append(&phone, Change::Name { name: "bad\u{7}".into() });
-        assert_eq!(names(&ours), ["", "phone"]);
-    }
-
-    #[test]
-    fn merging_takes_what_the_other_log_lacks_and_refuses_a_forged_or_orphaned_entry() {
-        let (laptop, phone) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut ours = Account::first(laptop.public());
-        link(&mut ours, &laptop, &phone, "phone");
-        let mut theirs = ours.clone();
-        theirs.append(&phone, Change::Name { name: "iphone".into() });
-        ours.append(&laptop, Change::Name { name: "laptop".into() });
-        assert_eq!(ours.merge(&theirs), Ok(1));
-        assert_eq!(names(&ours), ["iphone", "laptop"]);
-        let mut forged = ours.clone();
-        forged.entries.last_mut().expect("an entry").by = DeviceKey::generate().public();
-        assert!(ours.merge(&forged).expect_err("forged").contains("is not signed by"));
-        let mut orphaned = ours.bare();
-        orphaned.entries.push(ours.entries.last().expect("an entry").clone());
-        assert!(Account::checked(&orphaned).expect_err("orphaned").contains("names an entry neither log holds"));
-        assert!(ours.merge(&Account::fresh(laptop.public())).is_err());
-    }
-
-    #[test]
-    fn a_removed_device_is_out_with_whatever_it_did_that_its_removal_did_not_see() {
-        let (laptop, phone, thief) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let mut account = Account::first(laptop.public());
-        link(&mut account, &laptop, &phone, "phone");
-        let server = DeviceKey::generate().public();
-        account.append(&phone, Change::ListServer { server, relay: relay(), name: "kept".into(), host: None });
-        let mut stolen = account.clone();
-        link(&mut stolen, &phone, &thief, "thief");
-        stolen.append(&thief, Change::Remove { device: laptop.public() });
-        account.append(&laptop, Change::Remove { device: phone.public() });
-        let mut owner = account.clone();
-        owner.merge(&stolen).expect("merge");
-        let state = owner.state();
-        assert!(
-            state.members.is_empty(),
-            "the thief's removal stands by its own past, so all three are out: {:?}",
-            state.members
-        );
-        assert_eq!(state.servers.len(), 1, "what the phone did before its removal stands");
-        let late = owner.append(&phone, Change::Name { name: "back".into() });
-        assert!(!owner.state().is_member(&phone.public()), "{late:?} after the removal counts for nothing");
-    }
-
-    #[test]
-    fn a_removed_device_keeps_no_device_it_brought_in_and_its_late_leave_counts_for_nothing() {
-        let (laptop, phone) = (DeviceKey::generate(), DeviceKey::generate());
-        let (first, second) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut account = Account::first(laptop.public());
-        link(&mut account, &laptop, &phone, "phone");
-        let mut stolen = account.clone();
-        link(&mut stolen, &phone, &first, "first");
-        link(&mut stolen, &first, &second, "second");
-        account.append(&laptop, Change::Remove { device: phone.public() });
-        stolen.append(&phone, Change::Leave { to: Account::fresh(phone.public()).id() });
-        account.merge(&stolen).expect("merge");
-        assert_eq!(names(&account), [""], "only the laptop, unnamed, stays");
-        assert!(account.state().left.is_empty(), "a leave the removal did not see counts for nothing");
-    }
-
-    #[test]
-    fn a_link_of_a_removed_device_admits_nobody_its_removal_did_not_see() {
-        let (laptop, phone, thief) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let mut account = Account::first(laptop.public());
-        link(&mut account, &laptop, &phone, "phone");
-        let (invite, secret, _) = account.invite(&phone);
-        account.append(&laptop, Change::Remove { device: phone.public() });
-        assert!(account.state().open_invites.is_empty(), "a removed device's invite is no longer open");
-        account.entries.push(Account::join(account.id(), invite, &secret, &thief, "thief".into()));
-        assert!(!account.state().is_member(&thief.public()));
-    }
-
-    #[test]
-    fn removals_that_never_saw_their_targets_join_decide_the_same_in_any_order() {
-        let creator = DeviceKey::generate();
-        let [x, w, d, v] = [(); 4].map(|()| DeviceKey::generate());
-        let mut base = Account::first(creator.public());
-        let invites: Vec<_> = (0..3)
-            .map(|_| {
-                let (invite, secret, _) = base.invite(&creator);
-                (invite, secret)
-            })
-            .collect();
-        let joined = |account: &mut Account, (invite, secret): &(Digest, SecretKey), key: &DeviceKey| {
-            account.entries.push(Account::join(account.id(), *invite, secret, key, String::new()));
+    fn a_merge_ignores_a_stranger_and_refuses_what_no_honest_device_appends() {
+        let [laptop, phone, stranger] = devices();
+        let mut ours = named(&laptop);
+        admit(&mut ours, &laptop, &phone, "phone");
+        let mut theirs = Account::first(stranger.public());
+        let foreign = append(&mut theirs, &stranger, Change::Name { name: "x".into() });
+        let mut strangers = foreign.clone();
+        strangers.entry.account = ours.id();
+        strangers.signature = stranger.sign(&entry_claim(&strangers.entry));
+        assert_eq!(ours.merge(&[strangers]), Ok(0), "a device this copy never admitted adds nothing");
+        assert!(ours.merge(&[foreign]).expect_err("foreign").contains("another account"));
+        let mut copy = ours.clone();
+        let mut forged = append(&mut copy, &phone, Change::Name { name: "phone 2".into() });
+        forged.by = laptop.id();
+        assert!(ours.merge(&[forged]).expect_err("forged").contains("is not signed by"));
+        let mut later = append(&mut copy, &phone, Change::Name { name: "later".into() });
+        later.entry.at = i64::MAX;
+        later.signature = phone.sign(&entry_claim(&later.entry));
+        assert!(ours.merge(&[later]).expect_err("future").contains("check the clock"));
+        let unasked = Change::Admit {
+            device: stranger.public().clone(),
+            name: "stranger".into(),
+            consent: consent(ours.id(), &stranger, "someone else"),
         };
-        let (mut one, mut two, mut three) = (base.clone(), base.clone(), base.clone());
-        joined(&mut one, &invites[0], &x);
-        one.append(&x, Change::Remove { device: d.public() });
-        joined(&mut two, &invites[1], &w);
-        two.append(&w, Change::Remove { device: x.public() });
-        joined(&mut three, &invites[2], &d);
-        let (invite, secret, _) = three.invite(&d);
-        joined(&mut three, &(invite, secret), &v);
-        three.append(&v, Change::Remove { device: w.public() });
-        let (mut forward, mut backward) = (base.clone(), base);
-        for branch in [&one, &two, &three] {
-            forward.merge(branch).expect("merge");
-        }
-        for branch in [&three, &two, &one] {
-            backward.merge(branch).expect("merge");
-        }
-        assert_eq!(forward.state().members, backward.state().members);
-        assert_eq!(names(&forward), [""], "each removal stands by its own past, so only the creator stays");
+        let unasked = copy.clone().append(&laptop, unasked).expect("append");
+        assert!(ours.merge(&[unasked]).expect_err("unasked").contains("did not ask"));
+        assert!(copy.append(&phone, Change::Name { name: "x".repeat(65) }).is_err());
+        assert_eq!(names(&ours), ["laptop", "phone"]);
     }
 
     #[test]
-    fn a_device_that_left_or_was_removed_rejoins_through_a_fresh_link() {
-        let (laptop, phone) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut account = Account::first(laptop.public());
-        link(&mut account, &laptop, &phone, "phone");
-        account.append(&phone, Change::Leave { to: Account::fresh(phone.public()).id() });
-        assert!(!account.state().is_member(&phone.public()));
-        link(&mut account, &laptop, &phone, "phone");
-        assert!(account.state().is_member(&phone.public()), "a join after the leave starts a new membership");
-        account.append(&laptop, Change::Remove { device: phone.public() });
-        assert!(!account.state().is_member(&phone.public()));
-        link(&mut account, &laptop, &phone, "phone");
-        assert!(account.state().is_member(&phone.public()), "and after a removal too");
+    fn devices_that_remove_each_other_lose_to_whichever_removal_reaches_a_peer_first() {
+        let [laptop, phone, tablet] = devices();
+        let mut account = named(&laptop);
+        admit(&mut account, &laptop, &phone, "phone");
+        admit(&mut account, &phone, &tablet, "tablet");
+        let (mut on_laptop, mut on_phone) = (account.clone(), account.clone());
+        let phone_out = remove(&mut on_laptop, &laptop, &phone);
+        let laptop_out = remove(&mut on_phone, &phone, &laptop);
+        let (mut one, mut two) = (account.clone(), account);
+        one.merge(&[phone_out.clone(), laptop_out.clone()]).expect("merge");
+        two.merge(&[laptop_out, phone_out]).expect("merge");
+        assert_eq!(names(&one), ["laptop", "tablet"], "the phone let the tablet in, which stays");
+        assert_eq!(names(&two), ["phone", "tablet"]);
+        assert!(one.removal_of(&phone.id()).is_some() && one.removal_of(&laptop.id()).is_none());
     }
 
     #[test]
-    fn two_devices_that_remove_each_other_at_once_are_both_out() {
-        let (laptop, phone, tablet) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let mut account = Account::first(laptop.public());
-        link(&mut account, &laptop, &phone, "phone");
-        link(&mut account, &laptop, &tablet, "tablet");
-        let mut other = account.clone();
-        account.append(&laptop, Change::Remove { device: phone.public() });
-        other.append(&phone, Change::Remove { device: laptop.public() });
-        account.merge(&other).expect("merge");
-        assert_eq!(names(&account), ["tablet"]);
+    fn a_removal_is_final_and_keeps_what_its_device_wrote_before_it_arrived() {
+        let [laptop, phone, mac] = devices();
+        let mut account = named(&laptop);
+        admit(&mut account, &laptop, &phone, "phone");
+        let mut on_phone = account.clone();
+        let listed = Change::ListServer {
+            server: mac.id(),
+            endpoint: mac.public().endpoint(),
+            relay: relay(),
+            name: "mac".into(),
+            host: None,
+        };
+        let early = append(&mut on_phone, &phone, listed);
+        account.merge(&[early]).expect("merge");
+        remove(&mut account, &laptop, &phone);
+        let late = append(&mut on_phone, &phone, Change::Name { name: "late".into() });
+        assert_eq!(account.merge(&[late]), Ok(0));
+        assert_eq!(account.state().servers.len(), 1);
+        let again = admit(&mut on_phone, &phone, &phone, "again");
+        assert_eq!(account.merge(&[again]), Ok(0), "nothing lets a removed key in again");
+        assert!(account.append(&phone, Change::Name { name: "out".into() }).is_err());
     }
 
     #[test]
-    fn the_newest_server_entry_lists_it_and_a_leave_names_the_next_account() {
-        let laptop = DeviceKey::generate();
-        let mut account = Account::first(laptop.public());
-        let server = DeviceKey::generate().public();
-        let host = Some(laptop.public());
-        for name in ["laptop", "desk"] {
-            account.append(&laptop, Change::ListServer { server, relay: relay(), name: name.into(), host });
+    fn a_device_over_its_share_keeps_its_admissions_and_newest_entries_and_its_removals_always_fit() {
+        let [laptop, phone, tablet] = devices();
+        let mut account = named(&laptop);
+        admit(&mut account, &laptop, &phone, "phone");
+        admit(&mut account, &laptop, &tablet, "tablet");
+        let mut flooded = account.clone();
+        for at in 0..DEVICE_ENTRIES + 8 {
+            append(&mut flooded, &phone, Change::Name { name: format!("junk {at}") });
         }
-        let listed = account.state().servers.remove(0);
-        assert_eq!((listed.name.as_str(), listed.host), ("desk", host));
-        account.append(&laptop, Change::ForgetServer { server });
-        assert!(account.state().servers.is_empty());
-        let next = Account::fresh(laptop.public()).id();
-        account.append(&laptop, Change::Leave { to: next });
-        assert_eq!(account.state().left, [(laptop.public(), next)]);
-        assert!(account.state().members.is_empty());
+        remove(&mut flooded, &phone, &tablet);
+        account.merge(&flooded.entries).expect("merge");
+        let by_phone = account.entries.iter().filter(|signed| signed.by == phone.id());
+        assert_eq!(by_phone.count(), DEVICE_ENTRIES + 1);
+        assert_eq!(account.state().member(&phone.id()).expect("in").name, format!("junk {}", DEVICE_ENTRIES + 7));
+        assert!(account.entries.iter().any(|signed| matches!(signed.entry.change, Change::Admit { .. })));
+    }
+
+    #[test]
+    fn a_holder_sends_only_what_the_other_lacks_and_a_removed_device_checks_its_removal_by_a_stranger() {
+        let [laptop, phone, tablet] = devices();
+        let mut ours = named(&laptop);
+        admit(&mut ours, &laptop, &phone, "phone");
+        let mut theirs = ours.clone();
+        append(&mut theirs, &phone, Change::Name { name: "iphone".into() });
+        admit(&mut ours, &laptop, &tablet, "tablet");
+        let out = remove(&mut ours, &tablet, &phone);
+        assert_eq!(theirs.since(&ours.ids()).len(), 1);
+        let mut on_phone = theirs.clone();
+        let unknown = on_phone.take_removal(&phone.id(), &[], &out);
+        assert!(unknown.expect_err("the phone never saw the tablet").contains("not signed"));
+        let mut forged = out.clone();
+        forged.by = phone.id();
+        assert!(on_phone.take_removal(&phone.id(), &ours.admissions(), &forged).is_err());
+        on_phone.take_removal(&phone.id(), &ours.admissions(), &out).expect("its removal");
+        assert!(!on_phone.state().is_member(&phone.id()));
     }
 }

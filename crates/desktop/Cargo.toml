@@ -13,6 +13,7 @@ anyhow.workspace = true
 base64.workspace = true
 octopus-client.workspace = true
 octopus-proto.workspace = true
+octopus-release.workspace = true
 octopus-shell.workspace = true
 serde.workspace = true
 serde_json.workspace = true

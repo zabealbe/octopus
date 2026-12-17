@@ -125,7 +125,7 @@ impl Octopus {
     }
 
     fn lock_file(&self) -> anyhow::Result<(File, PathBuf)> {
-        std::fs::create_dir_all(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
+        octopus_client::servers::private_dir(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
         let path = self.dir.join("repair.lock");
         let file = File::options()
             .create(true)

@@ -2,35 +2,42 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use octopus_proto::account::{Account, Change, Link};
-use octopus_proto::device::{DeviceKey, PublicKey};
-use octopus_proto::ops::{AccountJoin, PairingPair};
-use octopus_proto::pairing::{Invite, Side};
-use octopus_proto::remote::{self, RelayUrl};
-use octopus_proto::{Op, Outcome, Request, Response, line};
+use futures::future::join_all;
+use octopus_proto::Error;
+use octopus_proto::account::{Change, as_name};
+use octopus_proto::device::DeviceId;
+use octopus_proto::ops::{PairingIntroduce, PairingPair};
+use octopus_proto::pairing::{Invite, Reach};
+use octopus_proto::remote::{EndpointId, RelayUrl};
+use octopus_proto::settings::Settings;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-use crate::account::{self, Book};
-use crate::connection::Identity;
+use crate::account::{self, Book, KeyStore};
+use crate::connection::{Connection, Identity};
+use crate::knock::{Knock, PROMPT};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "path", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Address {
     /// A server on this machine, which admits this OS user with no pairing.
     Local { socket: PathBuf },
-    /// A paired server on another machine, dialled by its pinned `key` through its `relay`.
-    Remote { key: PublicKey, relay: RelayUrl },
+    /// A paired server on another machine, checked against its pinned `id` and dialled at its `endpoint`.
+    Remote { id: DeviceId, endpoint: EndpointId, relay: RelayUrl },
+}
+
+impl From<Reach> for Address {
+    fn from(Reach { server, endpoint, relay }: Reach) -> Self {
+        Self::Remote { id: server, endpoint, relay }
+    }
 }
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local { socket } => write!(f, "{}", socket.display()),
-            Self::Remote { key, relay } => write!(f, "{key} at {relay}"),
+            Self::Remote { id, relay, .. } => write!(f, "{id} at {relay}"),
         }
     }
 }
@@ -64,10 +71,7 @@ pub struct Servers {
 }
 
 const SERVERS_FILE: &str = "servers.json";
-const DEVICE_KEY_FILE: &str = "device.key";
-/// A reply to a device the server does not know yet carries at most an account.
-const PAIRING_REPLY_BYTES: u64 = 4 << 20;
-const PAIRING_PATIENCE: Duration = Duration::from_secs(10);
+const DEVICE_KEY_FILE: &str = "device-2.key";
 
 /// The directory this client keeps its files in.
 #[derive(Debug, Clone)]
@@ -104,7 +108,14 @@ pub fn write_text(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
 
 pub fn create_parent(path: &std::path::Path) -> anyhow::Result<()> {
     let parent = path.parent().expect("a config file lives in a directory");
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))
+    private_dir(parent).with_context(|| format!("create {}", parent.display()))
+}
+
+/// Makes `dir` if it is missing, and leaves it to this OS user alone.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
 impl Servers {
@@ -117,17 +128,23 @@ impl Servers {
         Ok(servers)
     }
 
-    /// Every server this client reaches: the ones on this machine, then every one `me`'s account lists but those on
-    /// this machine, each under a name no earlier one takes.
+    /// Every server this client reaches: the ones on this machine, then, while `me`'s account holds it, every one the
+    /// account lists but those on this machine, each under a name no earlier one takes.
     pub fn reachable(&self, me: &Identity) -> Vec<Server> {
         let mut reachable = self.servers.clone();
-        let mine = me.key.public();
+        if !me.in_account() {
+            return reachable;
+        }
+        let mine = me.key().id();
         for listed in me.account.state().servers.into_iter().filter(|listed| listed.host != Some(mine)) {
             let mut name = listed.name.replace('/', "-");
             if name.is_empty() || reachable.iter().any(|known| known.name == name) {
-                name = format!("{name}-{}", &listed.key.hex()[..4]);
+                name = format!("{name}-{}", &listed.id.hex()[..4]);
             }
-            reachable.push(Server { name, address: Address::Remote { key: listed.key, relay: listed.relay } });
+            reachable.push(Server {
+                name,
+                address: Address::Remote { id: listed.id, endpoint: listed.endpoint, relay: listed.relay },
+            });
         }
         reachable
     }
@@ -163,27 +180,33 @@ impl Servers {
     }
 }
 
-impl Identity {
-    /// This machine's name, and the device key made on the first load and kept beside the server list.
-    pub fn load(config: &Config) -> anyhow::Result<Self> {
-        let path = config.file(DEVICE_KEY_FILE);
-        let key = match std::fs::read(&path) {
-            Ok(pkcs8) => DeviceKey::from_pkcs8(&pkcs8).map_err(|error| anyhow!("{}: {error}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let key = DeviceKey::generate();
-                create_parent(&path)?;
-                write_private(&path, key.pkcs8()).with_context(|| format!("write {}", path.display()))?;
-                key
-            }
-            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-        };
-        Self::open(machine_name()?, key, config)
+/// The device key kept in a file beside the server list, readable by this OS user alone.
+struct KeyFile(PathBuf);
+
+impl KeyStore for KeyFile {
+    fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.0) {
+            Ok(seeds) => Ok(Some(seeds)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("read {}", self.0.display())),
+        }
     }
 
-    /// This device under `name`, with the account kept in `config`.
-    pub fn open(name: String, key: DeviceKey, config: &Config) -> anyhow::Result<Self> {
-        let account = Book::load(config, &key)?;
-        Self::new(name, key, account)
+    fn keep(&self, seeds: &[u8]) -> anyhow::Result<()> {
+        create_parent(&self.0)?;
+        account::replace(&self.0, seeds)
+    }
+}
+
+impl Identity {
+    /// This machine's name, and the device whose key is kept beside the server list.
+    pub fn load(config: &Config) -> anyhow::Result<Self> {
+        Self::open(machine_name()?, Box::new(KeyFile(config.file(DEVICE_KEY_FILE))), config)
+    }
+
+    /// This device under `name`, its key kept in `keys` and its account in `config`.
+    pub fn open(name: String, keys: Box<dyn KeyStore>, config: &Config) -> anyhow::Result<Self> {
+        Self::new(name, Book::load(config, keys)?)
     }
 }
 
@@ -205,74 +228,24 @@ pub fn machine_name() -> anyhow::Result<String> {
     Ok(gethostname::gethostname().to_string_lossy().into_owned())
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(bytes)
-}
-
-/// Pairs with the server `invite` names and lists it in the account. Both sides prove the code over their own
-/// handshake's keys, so a peer in the middle gets pinned by neither.
+/// Pairs with the server `invite` names: the account it is handed already lists it, and keeps that entry once the
+/// server trusts the account.
 pub async fn pair(invite: &Invite, me: &Identity) -> anyhow::Result<Server> {
-    let Invite { code, server, relay } = invite;
-    let client = me.key.public();
-    let op = PairingPair {
-        client: me.name(),
-        proof: code.prove(Side::Client, server, &client),
-        account: me.account.account(),
-    };
-    let paired = unpaired_request(me, *server, relay, op)
-        .await
-        .map_err(|error| anyhow!("{server} refused to pair: {error:#}"))?;
-    if !code.proves(&paired.proof, Side::Server, server, &client) {
-        bail!("{server} did not prove it holds the code, so it was not pinned");
-    }
-    let listed =
-        Server { name: paired.server.clone(), address: Address::Remote { key: *server, relay: relay.clone() } };
+    let key = me.key();
+    let mut asking = Knock::dial(me, &key, &invite.reach, Error::CodeRefused).await?;
+    let paired = asking.ask(1, PairingPair { code: invite.code }, PROMPT).await?;
+    let name = as_name(&paired.server);
+    let listed = Server { name: name.clone(), address: invite.reach.clone().into() };
     listed.validate()?;
-    let change = Change::ListServer { server: *server, relay: relay.clone(), name: paired.server, host: None };
-    me.account.append(&me.key, change)?;
+    let Reach { server, endpoint, relay } = invite.reach.clone();
+    let mut account = me.account.account();
+    let entry = account
+        .append(&key, Change::ListServer { server, endpoint, relay, name, host: None })
+        .map_err(|error| anyhow!(error))?;
+    asking.ask(2, PairingIntroduce { client: me.name(), account: account.clone() }, PROMPT).await?;
+    asking.done();
+    me.account.absorb(account.id(), &[entry], &Settings::new(account.id()))?;
     Ok(listed)
-}
-
-/// Joins the account `link` names through the server holding its invite, and moves this device to it with the
-/// servers its old account listed.
-pub async fn join(link: &Link, me: &Identity) -> anyhow::Result<()> {
-    if me.account.account().id() == link.account {
-        bail!("Already in this account.");
-    }
-    let join = Account::join(link.account, link.invite, &link.secret, &me.key, me.name());
-    let op = AccountJoin { account: link.account, join };
-    let synced = unpaired_request(me, link.server, &link.relay, op)
-        .await
-        .map_err(|error| anyhow!("{} refused the link: {error:#}", link.server))?;
-    me.account.move_to(&me.key, synced.account, &synced.settings, &me.name(), true)
-}
-
-/// Sends `op` as the one request of a connection to a server that does not know this device yet, and reads its one
-/// reply.
-async fn unpaired_request<O: Op>(me: &Identity, server: PublicKey, relay: &RelayUrl, op: O) -> anyhow::Result<O::Ok> {
-    tokio::time::timeout(PAIRING_PATIENCE, async {
-        // A redial can forget this endpoint while the reply is on its way, and its last drop ends the connection.
-        let dialer = me.dialer().await?;
-        let connection = dialer.connect(&me.key, server, relay).await?;
-        let request = Request { id: 1, op: O::NAME.to_string(), args: serde_json::to_value(op)? };
-        let (mut send, receive) = connection.open_bi().await.context("open the stream")?;
-        send.write_all(line(&request).as_bytes()).await.context("send the request")?;
-        let mut reply = String::new();
-        BufReader::new(receive.take(PAIRING_REPLY_BYTES)).read_line(&mut reply).await.context("read the reply")?;
-        connection.close(remote::DONE, b"done");
-        let response: Response = serde_json::from_str(&reply).with_context(|| format!("{server} did not answer"))?;
-        if response.id != request.id {
-            bail!("{server} answered request {}, not {}", response.id, request.id);
-        }
-        match response.outcome {
-            Outcome::Ok(value) => serde_json::from_value(value).context("decode the reply"),
-            Outcome::Err(error) => bail!("{error}"),
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("{server} did not answer within {PAIRING_PATIENCE:?}"))?
 }
 
 /// Renames a server this client reaches: in this machine's list for one on it, else in the account.
@@ -289,30 +262,61 @@ pub fn rename(config: &Config, me: &Identity, from: &str, to: &str) -> anyhow::R
             known.name = to.to_string();
             locals.save(config)
         }
-        Address::Remote { key, .. } => {
-            let listed = me
-                .account
-                .state()
-                .servers
-                .into_iter()
-                .find(|listed| listed.key == key)
-                .ok_or_else(|| no_server(from))?;
-            me.account.append(&me.key, account::relisting(&listed, to))
+        Address::Remote { id, .. } => {
+            let listed =
+                me.account.state().servers.into_iter().find(|listed| listed.id == id).ok_or_else(|| no_server(from))?;
+            me.account.append(account::relisting(&listed, to)).map(drop)
         }
     }
 }
 
-/// Forgets a server this client reaches: from this machine's list for one on it, else from the account.
-pub fn forget(config: &Config, me: &Identity, name: &str) -> anyhow::Result<()> {
+/// Removes a server this client reaches from the account, so every device stops using it, and tells the server to
+/// stop trusting the account. One on this machine also leaves this machine's list until the app next starts; a remote
+/// one that cannot be told now is told by `sever_forgotten` once it answers. Resolves to whether the server was told.
+pub async fn forget(config: &Config, me: &Identity, name: &str) -> anyhow::Result<bool> {
     let mut locals = Servers::load(config)?;
     let server = locals.reach(me, name)?;
-    match server.address {
+    let id = match &server.address {
         Address::Local { .. } => {
+            let dialled = Connection::connect(&server.address, me).await.ok().map(|connected| connected.server().id);
             locals.servers.retain(|known| known.name != name);
-            locals.save(config)
+            locals.save(config)?;
+            dialled.or_else(|| hosted_here(me))
         }
-        Address::Remote { key, .. } => me.account.append(&me.key, Change::ForgetServer { server: key }),
+        Address::Remote { id, .. } => Some(*id),
+    };
+    if let Some(id) = id.filter(|id| me.account.state().servers.iter().any(|listed| listed.id == *id)) {
+        me.account.append(Change::ForgetServer { server: id })?;
     }
+    let told = Connection::sever(&server.address, me).await.is_ok();
+    if let Some(id) = id.filter(|_| told) {
+        me.account.severed(id)?;
+    }
+    Ok(told)
+}
+
+/// The server the account lists as hosted on this device.
+fn hosted_here(me: &Identity) -> Option<DeviceId> {
+    let mine = Some(me.key().id());
+    me.account.state().servers.into_iter().find(|listed| listed.host == mine).map(|listed| listed.id)
+}
+
+/// Tells each server the account forgot, and this device has not told yet, to stop trusting the account, naming each
+/// that could not be told now.
+pub async fn sever_forgotten(me: &Identity) -> Vec<String> {
+    if !me.in_account() {
+        return Vec::new();
+    }
+    let mine = Some(me.key().id());
+    let severing = me.account.unsevered().into_iter().filter(|server| server.host != mine).map(|server| async move {
+        let address = Address::Remote { id: server.id, endpoint: server.endpoint, relay: server.relay };
+        Connection::sever(&address, me)
+            .await
+            .and_then(|()| me.account.severed(server.id))
+            .err()
+            .map(|error| format!("{}: {error:#}", server.name))
+    });
+    join_all(severing).await.into_iter().flatten().collect()
 }
 
 fn no_server(name: &str) -> anyhow::Error {

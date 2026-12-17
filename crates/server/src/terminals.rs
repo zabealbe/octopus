@@ -343,7 +343,7 @@ impl State {
     /// A paired holder is labelled with the name its device gave last, or its key while it has given none.
     fn lock_holder(&self, holder: Client) -> LockHolder {
         match holder {
-            Client::Local(name) => LockHolder { name, key: None },
+            Client::Local(name) => LockHolder { name, device: None },
             Client::Paired(key) => {
                 let name = match self.store.device_name(&key) {
                     Ok(Some(name)) => name,
@@ -353,7 +353,7 @@ impl State {
                         key.to_string()
                     }
                 };
-                LockHolder { name, key: Some(key) }
+                LockHolder { name, device: Some(key) }
             }
         }
     }

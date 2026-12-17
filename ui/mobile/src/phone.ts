@@ -13,14 +13,17 @@ export const android = /Android/.test(navigator.userAgent);
 export const phone = {
   /** Whether the phone has the name it took on its first pairing. */
   named: () => invoke<boolean>("phone_named"),
-  /** Resolves to the key, in hex, of the server an invite pairs; rejects naming the part of the invite that is wrong. */
-  inviteKey: (invite: string) => invoke<string>("phone_invite_key", { invite }),
-  /** Resolves to the first eight hex digits of the account a link joins; rejects naming the part that is wrong. */
-  linkAccount: (link: string) => invoke<string>("phone_link_account", { link }),
+  /** Resolves to the id, in hex, of the server an invite pairs; rejects naming the part of the invite that is wrong. */
+  inviteId: (invite: string) => invoke<string>("phone_invite_id", { invite }),
   /** Resolves to the paired server's name; a phone that has never paired passes the name it takes. */
   pair: (invite: string, name: string | null) => invoke<string>("phone_pair", { invite, name }),
-  /** Joins the account a link names; a phone that has never paired passes the name it takes. */
-  join: (link: string, name: string | null) => invoke<void>("phone_join", { link, name }),
+  /** Rejects naming the part of a link that is wrong. */
+  link: (link: string) => invoke<void>("phone_link", { link }),
+  /** Asks on a link, resolving to the six digits both devices show; a phone that has never paired passes the name it
+   * takes. */
+  ask: (link: string, name: string | null) => invoke<string>("phone_ask", { link, name }),
+  /** Gives back the name the phone took to ask on a link it then joined nothing through. */
+  unname: () => invoke<void>("phone_unname"),
   /** The status bar's, the display cutout's and the navigation bar's reach, where the webview leaves them out of the
    * safe area. */
   insets: () => invoke<Insets | null>("phone_insets"),

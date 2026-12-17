@@ -1,25 +1,19 @@
-import { createSignal, For, Match, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createSignal, For, Match, Show, Switch, type JSX } from "solid-js";
 import { backend } from "@octopus/shared/backend.ts";
-import {
-  aboutCopy,
-  accountModes,
-  APPEARANCES,
-  LEAVE_CONFIRM,
-  NEXT_START,
-  REMOVE_CONFIRM,
-} from "@octopus/shared/ClientMenu.tsx";
-import { ZOOMS, type PairedAccount, type ShownOffer } from "@octopus/shared/generated.ts";
+import { aboutCopy, accountModes, APPEARANCES, LEAVE_CONFIRM, NEXT_START } from "@octopus/shared/ClientMenu.tsx";
+import { ZOOMS, type ShownOffer } from "@octopus/shared/generated.ts";
 import {
   accountLabel,
   clientStatus,
   expiry,
+  FORGET_CONFIRM,
   firstWhere,
   grouped,
   inviteCode,
-  isThisAccount,
   isThisClient,
   pairedAccounts,
 } from "@octopus/shared/pairing.ts";
+import { answer, ASKS, asking, hideLink, link, linkDevice, REMOVE_CONFIRM } from "@octopus/shared/linking.ts";
 import { clock, ticking } from "@octopus/shared/time.ts";
 import {
   account,
@@ -35,11 +29,28 @@ import {
   version,
   zoom,
 } from "@octopus/shared/state.ts";
-import { shortKey } from "./format";
+import { shortId } from "./format";
 import { feel } from "./feel";
 import { Icon } from "./Icon";
-import { go, showInSheet } from "./nav";
-import { Chev, Confirm, Field, Flab, Gap, Gl, Id, Mi, Note, Seg, Sep, ServerDot, Why } from "./parts";
+import { go, openSheet, showInSheet } from "./nav";
+import {
+  Chev,
+  Confirm,
+  Field,
+  Flab,
+  Gap,
+  Gl,
+  Id,
+  Mi,
+  Note,
+  Para,
+  Primary,
+  Secondary,
+  Seg,
+  Sep,
+  ServerDot,
+  Why,
+} from "./parts";
 import { NameField } from "./NameField";
 import { Sheet, SheetHead } from "./Sheet";
 import { copy } from "./Toast";
@@ -118,22 +129,41 @@ const JoinAccount = () => (
 export function ClientMenu() {
   const now = ticking();
   const { copied, copy: about } = aboutCopy();
-  const { mode, setMode, shownLink, removing, done } = accountModes();
+  const { mode, setMode, removing, remove, done } = accountModes();
   const succeed = () => {
     feel("success");
     done();
   };
   return (
     <Sheet>
-      <Show when={shownLink()}>
+      <Show when={link()}>
         {(shown) => (
           <>
-            <SheetHead title="Link a device" facts={[expiry(shown().expires_at, now(), "one device")]} back={done} />
+            <SheetHead
+              title="Link a device"
+              facts={[expiry(shown().expires_at, now(), "one device")]}
+              back={hideLink}
+            />
             <Shared qr={shown().qr} text={shown().link} what="link" copy="Copy link" />
           </>
         )}
       </Show>
-      <Show when={shownLink() === null}>
+      <Show when={asking()}>
+        {(asked) => (
+          <>
+            <SheetHead title="Link a device" facts={["one device asks"]} />
+            <div class="digits">{asked().number}</div>
+            <Gap n={2} />
+            <Para>{ASKS(asked().name)}</Para>
+            <Gap n={3} />
+            <Primary tap={() => answer(true).then(() => feel("success"), report)}>Let it in</Primary>
+            <Gap n={2} />
+            <Secondary tap={() => answer(false).catch(report)}>Refuse</Secondary>
+            <Gap n={2} />
+          </>
+        )}
+      </Show>
+      <Show when={link() === null && asking() === null}>
         <SheetHead title={me()} facts={[`account ${account().id}`]} />
         <Gl>devices</Gl>
         <Show
@@ -155,7 +185,7 @@ export function ClientMenu() {
                   <Show
                     when={device.this}
                     fallback={
-                      <button class="btn quiet" onClick={() => setMode({ remove: device })}>
+                      <button class="btn quiet" onClick={() => remove(device)}>
                         Remove
                       </button>
                     }
@@ -173,12 +203,12 @@ export function ClientMenu() {
               <Confirm
                 text={REMOVE_CONFIRM(device().name)}
                 act="Remove"
-                run={() => backend.accountRemove(device().key).then(succeed, report)}
+                run={() => backend.accountRemove(device().id).then(succeed, report)}
                 cancel={done}
               />
             )}
           </Show>
-          <Mi slot={<Icon name="qr" />} end={<Chev />} tap={() => backend.accountLink().then(setMode, report)}>
+          <Mi slot={<Icon name="qr" />} end={<Chev />} tap={() => linkDevice(() => openSheet({ is: "client" }))}>
             Link a device…
           </Mi>
           <Switch>
@@ -274,21 +304,18 @@ export function ServerMenu(props: { name: string }) {
     const shown = mode();
     return typeof shown === "string" ? null : shown;
   };
-  const { listed, note, refetch } = pairedAccounts(props.name);
+  const { listed, note } = pairedAccounts(props.name);
+  const left = () => server() === undefined && mode() !== "rename";
+  createEffect(() => left() && toMenu());
   const facts = () => {
     const shown = server();
     if (shown === undefined) return [];
     const reach = shown.reachable
       ? `reachable · ${rtt(shown.rtt_ms)}`
       : `unreachable since ${clock(shown.since, "h23")}`;
-    return [reach, shown.key === null ? "local socket" : `key ${shortKey(shown.key)}`];
+    return [reach, shown.id === null ? "local socket" : `id ${shortId(shown.id)}`];
   };
   const showCode = () => backend.serverOffer(props.name).then(setMode, report);
-  const revoke = (paired: PairedAccount) =>
-    backend.serverRevoke(props.name, paired.account).then(() => {
-      feel("success");
-      refetch();
-    }, report);
   const rename = (name: string) =>
     backend.serverRename(props.name, name).then(() => showInSheet({ is: "server", name }, "across"));
   const forget = () =>
@@ -348,11 +375,6 @@ export function ServerMenu(props: { name: string }) {
                           </Mi>
                         )}
                       </For>
-                      <Show when={!isThisAccount(paired)}>
-                        <Mi slot={<Icon name="x" />} danger tap={() => revoke(paired)}>
-                          Revoke account
-                        </Mi>
-                      </Show>
                     </>
                   )}
                 </For>
@@ -387,7 +409,7 @@ export function ServerMenu(props: { name: string }) {
           >
             <Gap n={2} />
             <Confirm
-              text={`Forget ${props.name}? Its tasks leave this account's lists; they keep running on ${props.name}. Pairing again needs a new code.`}
+              text={`${FORGET_CONFIRM(props.name)} Pairing again needs a new code.`}
               act="Forget"
               run={forget}
               cancel={() => setMode("main")}

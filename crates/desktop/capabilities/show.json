@@ -1,6 +1,15 @@
 {
   "identifier": "show",
-  "description": "The first open's show pages hear when to start and where the pointer is.",
+  "description": "The first open's show pages hear when to start and where the pointer is, and tell the show how far they are.",
   "webviews": ["show-*"],
-  "permissions": ["core:event:default"]
+  "permissions": [
+    "core:event:default",
+    "allow-show-scene",
+    "allow-show-ready",
+    "allow-show-app",
+    "allow-show-drive",
+    "allow-show-cursor",
+    "allow-show-alert",
+    "allow-show-skip"
+  ]
 }

@@ -8,6 +8,7 @@ mod folders;
 mod git;
 mod harness;
 mod host;
+mod links;
 mod listener;
 mod login;
 mod mic;
@@ -25,17 +26,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use octopus_proto::account::AccountId;
-use octopus_proto::device::{DeviceKey, PublicKey};
+use octopus_proto::device::{DeviceId, DeviceKey};
 pub(crate) use octopus_proto::lock;
 pub use octopus_proto::now;
 use octopus_proto::ops::{
-    AccountSync, AgentReportSession, BrowserClose, BrowserMove, BrowserOpen, BrowserReport, Done, Entries, FileCopy,
-    FileCreate, FileDelete, FileList, FileMove, FileSearch, FileWrite, FolderGet, HarnessCheck, HarnessList,
-    HarnessSet, Matches, Offer, PairingForget, PairingList, PairingOffer, Revised, ServerVersion, SessionHello,
-    SessionPing, SessionSync, Snapshot, TaskArchive, TaskCreate, TaskFocus, TaskGet, TaskMove, TaskRename,
-    TaskSetParent, TaskSetSession, TaskSetWorkspace, TermClaim, TermClose, TermInstallMicrophone, TermOpen, TermResize,
-    TermSend, TermTakeLock, Version, Welcome, WorkspaceAdd, WorkspaceList, WorkspaceRemove, WorkspaceRename,
-    WorkspaceSetColor, Workspaces, Written,
+    AccountAnswer, AccountOffer, AccountSync, AgentReportSession, BrowserClose, BrowserMove, BrowserOpen,
+    BrowserReport, Done, Entries, FileCopy, FileCreate, FileDelete, FileList, FileMove, FileSearch, FileWrite,
+    FolderGet, HarnessCheck, HarnessList, HarnessSet, Matches, Offer, PairingList, PairingOffer, PairingTrust, Revised,
+    ServerVersion, SessionHello, SessionPing, SessionSync, Snapshot, TaskArchive, TaskCreate, TaskFocus, TaskGet,
+    TaskMove, TaskRename, TaskSetParent, TaskSetSession, TaskSetWorkspace, TermClaim, TermClose, TermInstallMicrophone,
+    TermOpen, TermResize, TermSend, TermTakeLock, Version, Welcome, WorkspaceAdd, WorkspaceList, WorkspaceRemove,
+    WorkspaceRename, WorkspaceSetColor, Workspaces, Written,
 };
 use octopus_proto::remote::{Connection, RelayUrl};
 use octopus_proto::types::{AGENT_PANEL, BrowserPanel, Listening, PtyId, TaskId};
@@ -48,6 +49,7 @@ use client::Client;
 pub use harness::lay_out_files;
 use host::HostClient;
 pub use host::{TerminalHost, run_terminal_host};
+use links::Links;
 pub use listener::serve;
 use mic::Microphones;
 #[cfg(target_os = "macos")]
@@ -79,6 +81,7 @@ pub struct Server {
     device: DeviceKey,
     relay: RelayUrl,
     offers: Mutex<Offers>,
+    links: Mutex<Links>,
     worktrees: PathBuf,
     /// The harnesses folder, which `{files}` names in a harness.
     files: PathBuf,
@@ -87,7 +90,7 @@ pub struct Server {
     host: Arc<HostClient>,
     state: Mutex<State>,
     clients: Mutex<HashMap<Client, usize>>,
-    connections: Mutex<HashMap<PublicKey, Vec<Connection>>>,
+    connections: Mutex<HashMap<DeviceId, Vec<Connection>>>,
     mic: Microphones,
     pushes: broadcast::Sender<Push>,
     file_changes: mpsc::Sender<(TaskId, String)>,
@@ -156,6 +159,7 @@ impl Server {
             device,
             relay,
             offers: Mutex::default(),
+            links: Mutex::default(),
             worktrees: worktrees.to_path_buf(),
             files: files.to_path_buf(),
             program: host_program,
@@ -193,6 +197,7 @@ impl Server {
                 state.shells.entry(row.task).or_default().push(Shell { name: row.name, terminal });
             }
         }
+        server.evict(&mut state)?;
         drop(state);
         for orphan in hosted.into_keys() {
             report!("ending terminal {orphan}, which this server's store does not record");
@@ -228,9 +233,11 @@ impl Server {
             ServerVersion::NAME => {
                 call::<ServerVersion>(args, |_| Ok(Version { version: env!("CARGO_PKG_VERSION").into() }))
             }
-            PairingForget::NAME => call::<PairingForget>(args, |op| self.pairing_forget(op)),
-            PairingOffer::NAME => call::<PairingOffer>(args, |_| Ok::<Offer, Error>(self.offer())),
+            PairingOffer::NAME => call::<PairingOffer>(args, |_| Ok::<Offer, Error>(self.offer(client))),
             PairingList::NAME => call::<PairingList>(args, |_| self.pairing_list()),
+            PairingTrust::NAME => call::<PairingTrust>(args, |op| self.pairing_trust(client, op)),
+            AccountOffer::NAME => call::<AccountOffer>(args, |op| self.account_offer(client, op)),
+            AccountAnswer::NAME => call::<AccountAnswer>(args, |op| self.account_answer(client, op)),
             AccountSync::NAME => call::<AccountSync>(args, |op| self.account_sync(client, op)),
             WorkspaceAdd::NAME => call::<WorkspaceAdd>(args, |op| self.workspace_add(op)),
             WorkspaceList::NAME => {
@@ -322,7 +329,7 @@ impl Server {
 
     fn welcome(&self) -> Result<Welcome, Error> {
         let rev = lock(&self.state).store.rev()?;
-        Ok(Welcome { server: self.name.clone(), rev })
+        Ok(Welcome { server: self.hosted(), rev })
     }
 
     fn snapshot(&self) -> Result<Snapshot, Error> {

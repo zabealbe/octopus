@@ -189,17 +189,25 @@ impl<R: Runtime> BrowserPages<R> {
     }
 
     fn loaded_from(&self, server: &str, page: &Url) -> Result<Url, String> {
-        self.hosts.loaded_from(server, self.hub().key_elsewhere(server), page)
+        self.hosts.loaded_from(server, self.hub().id_elsewhere(server), page)
     }
 
     pub fn forget(&self, key: &str) {
         lock(&self.kept).remove(key);
     }
 
+    /// Whether the panel's page may lead to `page`: a file page is reached from another file page alone, since it reads
+    /// the files beside it.
+    fn leads(&self, key: &str, page: &Url) -> bool {
+        let kept = lock(&self.kept);
+        let from = kept.get(key).and_then(|kept| kept.url.as_ref());
+        page.scheme() != "file" || from.is_some_and(|from| from.scheme() == "file")
+    }
+
     /// What becomes of the navigation of the panel's page to `page`: one to the loopback of a server on another machine
     /// loads from that server's host.
     pub fn heading(&self, key: &str, page: &Url) -> Heading {
-        let Some((at, _)) = self.panel_of(key) else { return Heading::Stays };
+        let Some((at, _)) = self.panel_of(key).filter(|_| self.leads(key, page)) else { return Heading::Stays };
         match self.loaded_from(&at.server, page) {
             Ok(loaded) if is_loopback(page) && loaded != *page => Heading::Instead(loaded),
             _ => Heading::Goes,
@@ -242,12 +250,12 @@ impl<R: Runtime> BrowserPages<R> {
                 emit(app, FAILED_EVENT, Failed { task: at.key(), panel, url, error });
             }
             (Change::Opened { url, select }, Some((at, panel))) => {
-                if let Some(url) = self.page_of(&url) {
+                if let Some(url) = self.page_of(&url).filter(|page| self.leads(key, page)) {
                     emit(app, OPENED_EVENT, Opened { task: at.key(), panel, url: url.into(), select });
                 }
             }
             (Change::Held { link }, Some((at, panel))) => {
-                if let Some(link) = self.page_of(&link) {
+                if let Some(link) = self.page_of(&link).filter(|page| self.leads(key, page)) {
                     emit(app, HELD_EVENT, Held { task: at.key(), panel, link: link.into() });
                 }
             }
@@ -274,10 +282,12 @@ impl<R: Runtime> BrowserPages<R> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use tauri::Listener;
+    use octopus_proto::types::{BrowserId, TaskId};
+    use tauri::{Listener, Url};
 
-    use super::{BrowserPages, DOWNLOADED_EVENT, FAILED_EVENT};
+    use super::{BrowserPages, DOWNLOADED_EVENT, FAILED_EVENT, Heading, Kept, OPENED_EVENT};
     use crate::lock;
+    use crate::task_lists::TaskRef;
     use crate::webkit::Change;
 
     #[test]
@@ -295,5 +305,25 @@ mod tests {
         let failed = Change::Failed { url: "https://a.test/".into(), error: "gone".into() };
         pages.changed(gone, failed);
         assert_eq!(*lock(&heard), [r#"{"file":"a.zip","folder":"Downloads","success":true}"#]);
+    }
+
+    #[test]
+    fn only_a_file_page_leads_to_a_file_page() {
+        let app = tauri::test::mock_app();
+        let pages = BrowserPages::new(app.handle().clone()).expect("open the door");
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let hearing = Arc::clone(&opened);
+        app.listen_any(OPENED_EVENT, move |told| lock(&hearing).push(told.payload().to_string()));
+        for (key, showing) in [("web", "https://a.test/"), ("file", "file:///site/index.html")] {
+            let at = TaskRef { server: "server".into(), task: TaskId::random() };
+            let url = Some(Url::parse(showing).expect("a URL"));
+            lock(&pages.kept).insert(key.into(), Kept { at, panel: BrowserId::random(), url, title: String::new() });
+        }
+        let file = Url::parse("file:///site/secret.html").expect("a URL");
+        assert!(matches!(pages.heading("web", &file), Heading::Stays));
+        pages.changed("web", Change::Opened { url: file.to_string(), select: true });
+        assert_eq!(*lock(&opened), Vec::<String>::new(), "a web page opened a file page");
+        pages.changed("file", Change::Opened { url: file.to_string(), select: true });
+        assert!(lock(&opened).iter().any(|told| told.contains("secret.html")), "{opened:?}");
     }
 }

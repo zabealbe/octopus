@@ -1,18 +1,17 @@
 import { createSignal, For, Show } from "solid-js";
 import { backend } from "./backend";
-import type { PairedAccount, ShownOffer } from "./generated";
+import type { ShownOffer } from "./generated";
 import { closeMenu, closing, Confirm, copyKey, copyOnShortcut, Head, Item, Sep } from "./Menu";
 import {
   accountLabel,
   clientStatus,
   expiry,
+  FORGET_CONFIRM,
   firstWhere,
   grouped,
   inviteCode,
-  isThisAccount,
   isThisClient,
   pairedAccounts,
-  shortAccount,
 } from "./pairing";
 import { startRename } from "./SidebarControls";
 import { isLocal, report, serverLabel, serverView, showSidebar } from "./state";
@@ -30,17 +29,8 @@ export function ServerMenu(props: { name: string }) {
   };
   const copyInvite = (offered: ShownOffer) => copy(offered.offer.invite, "the pairing invite").then(closeMenu, report);
   copyOnShortcut(offer, copyInvite);
-  const { listed, note, refetch } = pairedAccounts(props.name);
+  const { listed, note } = pairedAccounts(props.name);
   const showCode = () => backend.serverOffer(props.name).then(setMode, report);
-  const revoke = (account: PairedAccount) =>
-    backend.serverRevoke(props.name, account.account).then(() => {
-      refetch();
-      toast(
-        <>
-          Revoked account <b>{shortAccount(account.account)}</b> on {label}
-        </>,
-      );
-    }, report);
   const forget = () =>
     backend.serverForget(props.name).then(() => {
       closeMenu();
@@ -78,7 +68,7 @@ export function ServerMenu(props: { name: string }) {
       </Show>
       <Show when={mode() === "forget"}>
         <Confirm act="Forget" run={forget} cancel={() => setMode("main")}>
-          Forget {label}? Its tasks leave this client's lists; they keep running on {label}.{" "}
+          {FORGET_CONFIRM(label)}{" "}
           {isLocal(props.name) ? "It returns when the app next starts." : "Pairing again needs a new invite."}
         </Confirm>
       </Show>
@@ -103,11 +93,6 @@ export function ServerMenu(props: { name: string }) {
               <>
                 <div class="client">
                   <span class="mono">{accountLabel(paired)}</span>
-                  <Show when={!isThisAccount(paired)}>
-                    <button class="mini" onClick={() => revoke(paired)}>
-                      Revoke
-                    </button>
-                  </Show>
                 </div>
                 <For each={firstWhere(paired.devices, isThisClient)}>
                   {(client) => (

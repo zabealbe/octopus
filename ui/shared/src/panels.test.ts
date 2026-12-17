@@ -9,7 +9,7 @@ const shell = (id: string, holder: string | null = null): PanelView => ({
   id,
   name: id,
   running: true,
-  lock_holder: holder === null ? null : { name: holder, key: null },
+  lock_holder: holder === null ? null : { name: holder, device: null },
   cols: 80,
   rows: 24,
   listening: "no",

@@ -476,7 +476,7 @@ async fn an_agent_starts_with_its_accounts_flags_whichever_process_of_the_device
     let app = identity("app", &key);
     let flags = AgentFlags::try_from("--model opus".to_string()).expect("flags");
     let set = Setting::AgentFlags([("sessions".to_string(), flags)].into());
-    app.account.update_settings(|settings| settings.set(&app.key, set)).expect("set");
+    app.account.update_settings(|settings, key| settings.set(key, set)).expect("set");
     let on_app = Connection::connect(&local(&running.socket), &app).await.expect("connecting syncs the settings");
     let workspace = workspace(&on_app, dir.path()).await;
     on_app.call(&sessions_harness("sessions", &starts)).await.expect("harness.set");

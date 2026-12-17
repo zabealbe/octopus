@@ -418,15 +418,16 @@ fn load_prefs(config: &Config, me: &Identity) -> anyhow::Result<Prefs> {
         zoom,
         agent_flags,
     } = old;
-    me.account.update_settings(|settings| {
+    me.account.update_settings(|settings, key| {
         let held = [
             (!section_order.is_empty()).then_some(Setting::SectionOrder(section_order)),
             (!collapsed.is_empty()).then_some(Setting::Collapsed(collapsed)),
             (!agent_flags.is_empty()).then_some(Setting::AgentFlags(agent_flags)),
         ];
         for setting in held.into_iter().flatten() {
-            settings.seed(&me.key, setting);
+            settings.seed(key, setting);
         }
+        Ok(())
     })?;
     let prefs = Prefs { pinned, surface, split, view, open, board, appearance, zoom, skill: false };
     save_prefs(config, &prefs)?;
@@ -540,11 +541,9 @@ mod tests {
         let _fresh = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a config dir");
         let config = Config::at(dir.clone());
-        let key = DeviceKey::generate();
-        let me = Identity::new("laptop".into(), DeviceKey::from_pkcs8(key.pkcs8()).expect("a key"), Book::memory(&key))
-            .expect("an identity");
+        let me = Identity::new("laptop".into(), Book::memory(DeviceKey::generate())).expect("an identity");
         let kept = Setting::Collapsed(vec!["kept".into()]);
-        me.account.update_settings(|settings| settings.set(&me.key, kept)).expect("set");
+        me.account.update_settings(|settings, key| settings.set(key, kept)).expect("set");
         let old = serde_json::json!({
             "pinned": true, "collapsed": ["acme"], "section_order": ["willow", "acme"], "surface": "files",
             "split": 0.5, "view": "task", "open": null, "board": null, "appearance": "dark", "zoom": 110,

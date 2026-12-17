@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use octopus_proto::account::Account;
-use octopus_proto::device::PublicKey;
+use octopus_proto::device::DeviceId;
 use octopus_proto::ops::{
     Accounts, BrowserClose, BrowserMove, BrowserOpen, BrowserReport, Done, Entries, FileCopy, FileCreate, FileDelete,
     FileList, FileMove, FileSearch, FileWrite, Folder, FolderGet, Hosted, Matches, Opened, PairedAccount, PairedClient,
@@ -33,19 +33,19 @@ const ROWS: u16 = 24;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Another device of the demo's own story, holding one terminal's lock so a client can take it over.
 const LAPTOP: &str = "studio-laptop";
-const LAPTOP_KEY: &str = "ed25519:df361f8fe4b1000bef699e6cc0bf5cb708d979d9799ebaf3aa092a3efd064861";
+const LAPTOP_ID: &str = "octopus:df361f8fe4b1000bef699e6cc0bf5cb708d979d9799ebaf3aa092a3efd064861";
 const WORKTREES: &str = "/work/worktrees";
 
 /// The client a request or stream comes from: the key its connection proved and the name it gave.
 #[derive(Clone)]
 pub(super) struct Caller {
-    pub key: PublicKey,
+    pub device: DeviceId,
     pub name: String,
 }
 
 impl Caller {
     fn holder(&self) -> LockHolder {
-        LockHolder { name: self.name.clone(), key: Some(self.key) }
+        LockHolder { name: self.name.clone(), device: Some(self.device) }
     }
 }
 
@@ -114,7 +114,7 @@ impl World {
             root: "/work".into(),
             color: Color::parse("teal-vivid").expect("a swatch of the matrix"),
         });
-        let laptop = LockHolder { name: LAPTOP.into(), key: Some(LAPTOP_KEY.parse().expect("a point on the curve")) };
+        let laptop = LockHolder { name: LAPTOP.into(), device: Some(LAPTOP_ID.parse().expect("an id")) };
         let working = Agent::Running { status: AgentStatus::Idle };
         self.add_task("tsk_tide0001", "Add a weekly tide chart", TaskState::Pinned, None, Some("weekly-tide-chart"));
         self.add_task("tsk_tide0002", "Pick the chart's colors", TaskState::Temporary, Some("tsk_tide0001"), None);
@@ -258,11 +258,11 @@ impl World {
     }
 
     pub(super) fn hosted(&self) -> Hosted {
-        Hosted { key: self.computer.key(), relay: RELAY.clone(), name: NAME.into() }
+        Hosted { id: self.computer.id(), endpoint: self.computer.endpoint(), relay: RELAY.clone(), name: NAME.into() }
     }
 
-    pub(super) fn keep_account(&mut self, account: &Account) {
-        self.account = Some(account.clone());
+    pub(super) fn keep_account(&mut self, account: Account) {
+        self.account = Some(account);
     }
 
     pub(super) fn accounts(&self, caller: &Caller) -> Accounts {
@@ -273,10 +273,10 @@ impl World {
                 .members
                 .into_iter()
                 .map(|member| PairedClient {
-                    connected: member.key == caller.key,
-                    seen_at: (member.key == caller.key).then(now),
+                    connected: member.id == caller.device,
+                    seen_at: (member.id == caller.device).then(now),
                     name: member.name,
-                    key: member.key,
+                    id: member.id,
                     hosts: false,
                 })
                 .collect(),
@@ -512,7 +512,7 @@ impl World {
     pub(super) fn term_claim(&mut self, caller: &Caller, op: TermClaim) -> Result<Revised, Error> {
         let panel = self.panel(&op.task, &op.panel)?;
         if let Some(holder) = &panel.lock_holder
-            && holder.key != Some(caller.key)
+            && holder.device != Some(caller.device)
         {
             return Err(Error::PtyLocked { holder: holder.name.clone() });
         }
@@ -524,7 +524,8 @@ impl World {
     }
 
     pub(super) fn term_resize(&mut self, caller: &Caller, op: TermResize) -> Result<Revised, Error> {
-        if self.panel(&op.task, &op.panel)?.lock_holder.as_ref().and_then(|holder| holder.key) != Some(caller.key) {
+        if self.panel(&op.task, &op.panel)?.lock_holder.as_ref().and_then(|holder| holder.device) != Some(caller.device)
+        {
             return Err(Error::conflict("only the terminal's lock holder resizes it"));
         }
         self.resize(&op.task, &op.panel, op.cols, op.rows, None)
@@ -537,7 +538,7 @@ impl World {
             panel.lock_holder = Some(caller.holder());
         }
         match &panel.lock_holder {
-            Some(holder) if holder.key != Some(caller.key) => {
+            Some(holder) if holder.device != Some(caller.device) => {
                 return Err(Error::PtyLocked { holder: holder.name.clone() });
             }
             None => return Err(Error::conflict("the terminal's lock is free; take it first")),
@@ -546,14 +547,14 @@ impl World {
         let pty = panel.id.clone();
         let revised = if relocked { self.touch(&op.task) } else { self.unchanged() };
         let text = if op.enter { format!("{}\r", op.text) } else { op.text };
-        let typed = self.type_into(&pty, &caller.key, &text);
+        let typed = self.type_into(&pty, &caller.device, &text);
         Ok((revised, pty, typed))
     }
 
     pub(super) fn attach(
         &mut self,
         pty: &PtyId,
-        viewer: PublicKey,
+        viewer: DeviceId,
     ) -> Result<(Piece, broadcast::Receiver<Piece>), Error> {
         let (cols, rows) = self.size(pty).ok_or_else(|| Error::not_found(format!("terminal {pty}")))?;
         let term = self.terms.get_mut(pty).ok_or_else(|| Error::not_found(format!("terminal {pty}")))?;
@@ -566,22 +567,22 @@ impl World {
     }
 
     /// A client stops showing the terminal on one stream; its lock frees once it shows it on none.
-    pub(super) fn detach(&mut self, pty: &PtyId, viewer: PublicKey) {
+    pub(super) fn detach(&mut self, pty: &PtyId, viewer: DeviceId) {
         let Some(term) = self.terms.get_mut(pty) else { return };
         if term.detach(viewer) {
             return;
         }
         let task = term.task.clone();
         let Ok(panel) = self.panel(&task, &pty.0) else { return };
-        if panel.lock_holder.as_ref().is_some_and(|holder| holder.key == Some(viewer)) {
+        if panel.lock_holder.as_ref().is_some_and(|holder| holder.device == Some(viewer)) {
             panel.lock_holder = None;
             self.touch(&task);
         }
     }
 
-    pub(super) fn type_into(&mut self, pty: &PtyId, typist: &PublicKey, text: &str) -> Vec<Typed> {
+    pub(super) fn type_into(&mut self, pty: &PtyId, typist: &DeviceId, text: &str) -> Vec<Typed> {
         let holds = self.tasks.values().flat_map(|task| &task.panels).any(|panel| {
-            panel.id == *pty && panel.lock_holder.as_ref().is_some_and(|holder| holder.key == Some(*typist))
+            panel.id == *pty && panel.lock_holder.as_ref().is_some_and(|holder| holder.device == Some(*typist))
         });
         match self.terms.get_mut(pty) {
             Some(term) if holds => term.type_text(text, &self.project),

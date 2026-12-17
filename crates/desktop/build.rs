@@ -1,5 +1,14 @@
 const TOKENS: &str = "../../ui/design/desktop/tokens.css";
 
+macro_rules! app_commands {
+    ($($command:ident),* $(,)?) => {
+        /// The app's own commands, each refused to a webview whose capability does not name it.
+        const COMMANDS: &[&str] = &[$(stringify!($command)),*];
+    };
+}
+
+include!("app_commands.rs");
+
 fn token(tokens: &str, name: &str) -> String {
     let declared = format!("--{name}:");
     let start = tokens.find(&declared).unwrap_or_else(|| panic!("{TOKENS} declares --{name}")) + declared.len();
@@ -31,5 +40,6 @@ fn main() {
     // The traffic lights center on the title bar, which keeps its height at every zoom.
     let chrome = token(&tokens, "chrome-h");
     println!("cargo:rustc-env=OCTOPUS_CHROME_H={}", chrome.strip_suffix("px").expect("--chrome-h is in px"));
-    tauri_build::build();
+    let commands = tauri_build::AppManifest::new().commands(COMMANDS);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("build the app");
 }
