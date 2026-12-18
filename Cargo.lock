@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4359,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-mobile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4385,7 +4385,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -4405,7 +4405,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-release"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4414,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4435,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-shell"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
